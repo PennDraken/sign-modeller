@@ -1,0 +1,5 @@
+Pillow>=10.0
+numpy>=1.24
+scikit-image>=0.21
+open3d>=0.18
+trimesh>=4.0

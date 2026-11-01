@@ -1,0 +1,1933 @@
+"""Tkinter UI for the sign modeller."""
+import http.client
+import json
+import copy
+import math
+import os
+import queue
+import re
+import threading
+import time
+import tkinter as tk
+from io import BytesIO
+from tkinter import filedialog, ttk
+from tkinter import font as tkfont
+from urllib.parse import urlparse
+
+import numpy as np
+import open3d as o3d
+from PIL import Image, ImageTk
+
+import fetch_images_on_site as fetcher
+import sign_model
+
+BG = "#000000"
+FG = "#FFFFFF"
+FONT = "AppFont"
+FONT_BIG = "AppFontBig"
+THUMB_SIZE = 128
+CELL_PAD = 6
+CELL_WIDTH = THUMB_SIZE + 2 * CELL_PAD + 4
+PREVIEW_SIZE = 64
+PREVIEW_CELL_WIDTH = PREVIEW_SIZE + 2 * CELL_PAD + 4
+IMAGES_PER_PAGE = 100
+MAX_ZOOM = 32.0
+ZOOM_STEP = 1.2
+WHEEL_PAN = 80
+ORBIT_SENSITIVITY = 1.4
+WHEEL_ZOOM_SENSITIVITY = 4.0
+THUMB_WORKERS = 3
+DEFAULT_SIGN_THICKNESS = 4.0
+MIN_SIGN_THICKNESS = 0.1
+MAX_SIGN_THICKNESS = 500.0
+DEFAULT_SIGN_WIDTH = sign_model.MODEL_WIDTH_MM
+MIN_SIGN_DIMENSION = 1.0
+MAX_SIGN_DIMENSION = 100000.0
+LEGACY_THICKNESS_DEFAULT = 0.04
+_O3D_GUI_INITIALIZED = False
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff")
+PIL_FORMAT_EXTS = {"JPEG": ".jpg", "PNG": ".png", "GIF": ".gif", "BMP": ".bmp", "WEBP": ".webp", "TIFF": ".tif"}
+PROJECTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "projects")
+PROJECT_FILE = "project.json"
+PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$")
+MAX_WEB_IMAGES = 300
+MAX_WEB_IMAGES_LIMIT = 10000
+DOWNLOAD_ERRORS = (OSError, ValueError, http.client.HTTPException, Image.DecompressionBombError)
+
+
+# ---------------------------------------------------------------- helpers
+
+def shorten(text, limit):
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def shorten_left(text, limit):
+    return text if len(text) <= limit else "..." + text[-(limit - 3):]
+
+
+def list_folder_images(folder):
+    try:
+        names = sorted(os.listdir(folder), key=str.lower)
+    except OSError:
+        return []
+    paths = (os.path.join(folder, n) for n in names if n.lower().endswith(IMAGE_EXTS))
+    return [p for p in paths if os.path.isfile(p)]
+
+
+def setup_theme(root):
+    families = set(tkfont.families(root))
+    family = next((f for f in ("Consolas", "DejaVu Sans Mono", "Menlo", "Courier New") if f in families), "Courier")
+    root._sign_modeller_fonts = (
+        tkfont.Font(root, name=FONT, family=family, size=10),
+        tkfont.Font(root, name=FONT_BIG, family=family, size=18, weight="bold"),
+    )
+
+    for option, value in (
+        ("*Font", FONT), ("*Background", BG), ("*Foreground", FG),
+        ("*activeBackground", FG), ("*activeForeground", BG),
+        ("*selectBackground", FG), ("*selectForeground", BG),
+        ("*highlightBackground", BG), ("*highlightColor", FG),
+        ("*insertBackground", FG), ("*selectColor", BG),
+        ("*troughColor", BG), ("*disabledForeground", FG),
+    ):
+        root.option_add(option, value)
+
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    for orient in ("Vertical", "Horizontal"):
+        name = f"{orient}.TScrollbar"
+        style.configure(name, background=BG, troughcolor=BG, bordercolor=FG, arrowcolor=FG,
+                        lightcolor=BG, darkcolor=BG, gripcount=0)
+        style.map(name, background=[("active", FG)], arrowcolor=[("active", BG)])
+
+
+class FlatButton(tk.Frame):
+    """Label-based button so the white outline renders identically on every platform."""
+
+    def __init__(self, parent, text, command, width=0):
+        # The 1px frame padding in FG is the outline.
+        super().__init__(parent, bg=FG, padx=1, pady=1)
+        self._command = command
+        self.label = tk.Label(self, text=text, bg=BG, fg=FG, padx=12, pady=4, width=width, cursor="hand2")
+        self.label.pack(fill="both", expand=True)
+        self.label.bind("<Enter>", lambda e: self._set_colors(BG, FG))
+        self.label.bind("<Leave>", lambda e: self._set_colors(FG, BG))
+        self.label.bind("<ButtonRelease-1>", self._on_release)
+
+    def _set_colors(self, fg, bg):
+        self.label.configure(fg=fg, bg=bg)
+
+    def _on_release(self, event):
+        if self.label.winfo_containing(event.x_root, event.y_root) is self.label:
+            self._command()
+
+
+def make_button(parent, text, command, **kw):
+    return FlatButton(parent, text, command, **kw)
+
+
+def make_entry(parent, **kw):
+    return tk.Entry(parent, bg=BG, fg=FG, insertbackground=FG, relief="flat", bd=0,
+                    highlightthickness=1, highlightbackground=FG, highlightcolor=FG, **kw)
+
+
+def make_separator(parent):
+    return tk.Frame(parent, bg=FG, height=1)
+
+
+def on_mousewheel(event):
+    """Route wheel events to the scrollable widget under the pointer."""
+    try:
+        widget = event.widget.winfo_containing(event.x_root, event.y_root)
+    except (tk.TclError, AttributeError, KeyError):
+        return
+    while widget is not None:
+        if isinstance(widget, (ScrollFrame, ImageCanvas, Open3DPreview)):
+            widget.scroll(event)
+            return
+        widget = widget.master
+
+
+def flatten(img):
+    """Return an RGB copy with any transparency composited onto the background colour."""
+    if img.mode in ("RGBA", "LA", "P", "PA"):
+        rgba = img.convert("RGBA")
+        out = Image.new("RGB", rgba.size, BG)
+        out.paste(rgba, mask=rgba.getchannel("A"))
+        return out
+    return img.convert("RGB")
+
+
+# ---------------------------------------------------------------- model
+
+class Project:
+    def __init__(self, path, data):
+        self.path = path
+        self.data = data
+        self.data.setdefault("images", [])
+        self.data.setdefault("folders", [])
+        self.data.setdefault("shapes", {})
+        self.data.setdefault("dimensions", {})
+        self.data.setdefault("show_bolts", True)
+        self.data.setdefault("edited_images", [])
+        if self.data.get("thickness_unit") != "mm":
+            try:
+                legacy_thickness = float(self.data.get("thickness", LEGACY_THICKNESS_DEFAULT))
+            except (TypeError, ValueError):
+                legacy_thickness = LEGACY_THICKNESS_DEFAULT
+            if not math.isfinite(legacy_thickness):
+                legacy_thickness = LEGACY_THICKNESS_DEFAULT
+            self.data["thickness"] = legacy_thickness * sign_model.MODEL_WIDTH_MM
+            self.data["thickness_unit"] = "mm"
+
+    @property
+    def name(self):
+        return self.data.get("name") or os.path.basename(self.path)
+
+    @property
+    def images(self):
+        return self.data["images"]
+
+    @property
+    def folders(self):
+        return self.data["folders"]
+
+    @property
+    def edited_images(self):
+        return self.data["edited_images"]
+
+    @property
+    def last_opened(self):
+        return self.data.get("last_opened", 0)
+
+    @property
+    def thickness(self):
+        try:
+            value = float(self.data.get("thickness", DEFAULT_SIGN_THICKNESS))
+        except (TypeError, ValueError):
+            return DEFAULT_SIGN_THICKNESS
+        if not math.isfinite(value):
+            return DEFAULT_SIGN_THICKNESS
+        return min(max(value, MIN_SIGN_THICKNESS), MAX_SIGN_THICKNESS)
+
+    @property
+    def show_bolts(self):
+        return bool(self.data.get("show_bolts", True))
+
+    def dimensions_for(self, path, outline, image_size=None):
+        key = os.path.abspath(path)
+        dimensions = self.data["dimensions"].get(key)
+        aspect = 1.0
+        if outline and len(outline) >= 3:
+            points = np.asarray(outline, dtype=np.float64)
+            width_fraction = float(np.ptp(points[:, 0]))
+            height_fraction = float(np.ptp(points[:, 1]))
+            image_width, image_height = image_size or (1, 1)
+            outline_width = width_fraction * image_width
+            outline_height = height_fraction * image_height
+            if outline_width > 1e-9:
+                aspect = outline_height / outline_width
+        if dimensions is None:
+            dimensions = {"width_mm": DEFAULT_SIGN_WIDTH,
+                          "height_mm": DEFAULT_SIGN_WIDTH * aspect,
+                          "linked": True}
+            self.data["dimensions"][key] = dimensions
+        try:
+            width_mm = float(dimensions.get("width_mm", DEFAULT_SIGN_WIDTH))
+            height_mm = float(dimensions.get("height_mm", width_mm))
+        except (TypeError, ValueError):
+            width_mm, height_mm = DEFAULT_SIGN_WIDTH, DEFAULT_SIGN_WIDTH
+        if not math.isfinite(width_mm) or width_mm <= 0:
+            width_mm = DEFAULT_SIGN_WIDTH
+        if not math.isfinite(height_mm) or height_mm <= 0:
+            height_mm = width_mm
+        width_mm = min(max(width_mm, MIN_SIGN_DIMENSION), MAX_SIGN_DIMENSION)
+        height_mm = min(max(height_mm, MIN_SIGN_DIMENSION), MAX_SIGN_DIMENSION)
+        linked = bool(dimensions.get("linked", True))
+        if linked:
+            height_mm = min(max(width_mm * aspect, MIN_SIGN_DIMENSION), MAX_SIGN_DIMENSION)
+            dimensions["height_mm"] = height_mm
+        return width_mm, height_mm, linked
+
+    def set_dimensions(self, path, width_mm, height_mm, linked):
+        self.data["dimensions"][os.path.abspath(path)] = {
+            "width_mm": width_mm,
+            "height_mm": height_mm,
+            "linked": linked,
+        }
+
+    @classmethod
+    def create(cls, name):
+        folder = os.path.join(PROJECTS_DIR, name)
+        if os.path.exists(folder):
+            raise ValueError(f"Project '{name}' already exists.")
+        os.makedirs(folder)
+        now = time.time()
+        project = cls(folder, {"name": name, "created": now, "last_opened": now,
+                       "thickness": DEFAULT_SIGN_THICKNESS, "thickness_unit": "mm"})
+        project.save()
+        return project
+
+    @classmethod
+    def load(cls, folder):
+        with open(os.path.join(folder, PROJECT_FILE), encoding="utf-8") as f:
+            return cls(folder, json.load(f))
+
+    @classmethod
+    def list_all(cls):
+        if not os.path.isdir(PROJECTS_DIR):
+            return []
+        projects = []
+        for entry in os.scandir(PROJECTS_DIR):
+            if entry.is_dir() and os.path.isfile(os.path.join(entry.path, PROJECT_FILE)):
+                try:
+                    projects.append(cls.load(entry.path))
+                except (OSError, ValueError):
+                    continue
+        return sorted(projects, key=lambda p: p.last_opened, reverse=True)
+
+    def save(self):
+        target = os.path.join(self.path, PROJECT_FILE)
+        tmp = target + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, indent=2)
+        os.replace(tmp, target)
+
+    def touch(self):
+        self.data["last_opened"] = time.time()
+        self.save()
+
+    def add_images(self, paths):
+        for path in map(os.path.abspath, paths):
+            if path not in self.images:
+                self.images.append(path)
+        self.save()
+
+    def add_folder(self, folder):
+        folder = os.path.abspath(folder)
+        if folder not in self.folders:
+            self.folders.append(folder)
+        self.save()
+
+    def shape_for(self, path):
+        return self.data["shapes"].get(os.path.abspath(path))
+
+    def set_shape(self, path, outline):
+        self.data["shapes"][os.path.abspath(path)] = outline
+
+
+# ---------------------------------------------------------------- generic widgets
+
+class ScrollFrame(tk.Frame):
+    """Vertically scrollable frame. Put content in `.inner`."""
+
+    def __init__(self, parent, on_width=None):
+        super().__init__(parent)
+        self._on_width = on_width
+        self.canvas = tk.Canvas(self, bg=BG, bd=0, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=scrollbar.set)
+        self.inner = tk.Frame(self.canvas)
+        self._window = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
+        scrollbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+
+    def _on_canvas_configure(self, event):
+        self.canvas.itemconfigure(self._window, width=event.width)
+        if self._on_width:
+            self._on_width(event.width)
+
+    def scroll(self, event):
+        if self.canvas.yview() == (0.0, 1.0):
+            return
+        up = event.num == 4 or getattr(event, "delta", 0) > 0
+        self.canvas.yview_scroll(-1 if up else 1, "units")
+
+
+class Modal(tk.Toplevel):
+    def __init__(self, parent, title, size=None):
+        super().__init__(parent)
+        self.withdraw()
+        self.title(title)
+        self.configure(bg=BG)
+        self.transient(parent)
+        self.result = None
+        self._size = size
+        self.protocol("WM_DELETE_WINDOW", self.cancel)
+        self.bind("<Escape>", lambda e: self.cancel())
+
+    def cancel(self):
+        self.result = None
+        self.destroy()
+
+    def show(self):
+        self.update_idletasks()
+        w, h = self._size or (self.winfo_reqwidth(), self.winfo_reqheight())
+        parent = self.master.winfo_toplevel()
+        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+        self.geometry(f"{w}x{h}+{max(x, 0)}+{max(y, 0)}")
+        self.deiconify()
+        self.grab_set()
+        self.focus_set()
+        self.wait_window()
+        return self.result
+
+
+class MessageDialog(Modal):
+    def __init__(self, parent, title, text):
+        super().__init__(parent, title)
+        tk.Label(self, text=text, justify="left", wraplength=420).pack(padx=20, pady=(20, 12), anchor="w")
+        ok = make_button(self, "OK", self.destroy)
+        ok.pack(pady=(0, 20))
+        self.bind("<Return>", lambda e: self.destroy())
+
+
+class UnsavedChangesDialog(Modal):
+    def __init__(self, parent):
+        super().__init__(parent, "Unsaved sign changes")
+        tk.Label(self, text="Save changes to this sign before continuing?", anchor="w").pack(
+            fill="x", padx=20, pady=(20, 16))
+        buttons = tk.Frame(self)
+        buttons.pack(fill="x", padx=20, pady=(0, 20))
+        make_button(buttons, "CANCEL", lambda: self.choose("cancel")).pack(side="right")
+        make_button(buttons, "DISCARD UNSAVED CHANGES", lambda: self.choose("discard")).pack(side="right", padx=8)
+        make_button(buttons, "SAVE", lambda: self.choose("save")).pack(side="right")
+
+    def choose(self, choice):
+        self.result = choice
+        self.destroy()
+
+
+class ExportConflictDialog(Modal):
+    def __init__(self, parent, filename):
+        super().__init__(parent, "GLB file already exists")
+        tk.Label(self, text=f"{filename} already exists. Replace it?", anchor="w").pack(
+            fill="x", padx=20, pady=(20, 16))
+        buttons = tk.Frame(self)
+        buttons.pack(fill="x", padx=20, pady=(0, 20))
+        make_button(buttons, "CANCEL", lambda: self.choose("cancel")).pack(side="right")
+        make_button(buttons, "SKIP", lambda: self.choose("skip")).pack(side="right", padx=6)
+        make_button(buttons, "REPLACE ALL", lambda: self.choose("replace_all")).pack(side="right", padx=6)
+        make_button(buttons, "REPLACE", lambda: self.choose("replace")).pack(side="right")
+
+    def choose(self, choice):
+        self.result = choice
+        self.destroy()
+
+
+def show_message(parent, title, text):
+    MessageDialog(parent, title, text).show()
+
+
+class PromptDialog(Modal):
+    def __init__(self, parent, title, prompt, initial=""):
+        super().__init__(parent, title)
+        tk.Label(self, text=prompt).pack(padx=20, pady=(20, 6), anchor="w")
+        self.entry = make_entry(self, width=40)
+        self.entry.insert(0, initial)
+        self.entry.pack(padx=20, ipady=4, fill="x")
+        buttons = tk.Frame(self)
+        buttons.pack(padx=20, pady=16, anchor="e")
+        make_button(buttons, "CANCEL", self.cancel).pack(side="right")
+        make_button(buttons, "OK", self.ok).pack(side="right", padx=(0, 8))
+        self.entry.bind("<Return>", lambda e: self.ok())
+        self.after_idle(self.entry.focus_set)
+
+    def ok(self):
+        self.result = self.entry.get().strip()
+        self.destroy()
+
+
+# ---------------------------------------------------------------- thumbnails
+
+class ThumbnailLoader:
+    """Decodes small in-memory thumbnails on worker threads; PhotoImages are created on the Tk thread."""
+
+    def __init__(self, widget, size):
+        self._widget = widget
+        self._size = size
+        self._requests = queue.Queue()
+        self._results = queue.Queue()
+        self._cache = {}
+        self._callbacks = {}
+        for _ in range(THUMB_WORKERS):
+            threading.Thread(target=self._work, daemon=True).start()
+        self._widget.after(50, self._poll)
+
+    def request(self, path, callback):
+        try:
+            key = (path, os.path.getmtime(path))
+        except OSError:
+            key = (path, None)
+        if key in self._cache:
+            callback(self._cache[key])
+            return
+        pending = key in self._callbacks
+        self._callbacks.setdefault(key, []).append(callback)
+        if not pending:
+            self._requests.put(key)
+
+    def cancel_pending(self):
+        self._callbacks.clear()
+        try:
+            while True:
+                self._requests.get_nowait()
+        except queue.Empty:
+            pass
+
+    def _work(self):
+        size = (self._size, self._size)
+        while True:
+            key = self._requests.get()
+            try:
+                with Image.open(key[0]) as img:
+                    img.draft("RGB", size)
+                    img.thumbnail(size)
+                    thumb = flatten(img)
+            except (OSError, ValueError, Image.DecompressionBombError):
+                thumb = None
+            self._results.put((key, thumb))
+
+    def _poll(self):
+        # Bounded per tick so creating many PhotoImages never stalls the UI.
+        deadline = time.perf_counter() + 0.012
+        while time.perf_counter() < deadline:
+            try:
+                key, thumb = self._results.get_nowait()
+            except queue.Empty:
+                break
+            photo = ImageTk.PhotoImage(thumb, master=self._widget) if thumb else None
+            self._cache[key] = photo
+            for callback in self._callbacks.pop(key, []):
+                try:
+                    callback(photo)
+                except tk.TclError:
+                    pass  # target widget was destroyed
+        self._widget.after(10 if not self._results.empty() else 50, self._poll)
+
+
+# ---------------------------------------------------------------- image canvas
+
+class ImageCanvas(tk.Canvas):
+    """Full-resolution image view with editable outline nodes and direct pan/zoom controls."""
+
+    def __init__(self, parent, on_change=None):
+        super().__init__(parent, bg=BG, bd=0, highlightthickness=0)
+        self._image = None
+        self._source = None
+        self._outline = []
+        self._path = None
+        self._on_change = on_change
+        self._drag_node = None
+        self._name = ""
+        self._photo = None
+        self._scale = 1.0
+        self._ox = 0.0  # image coordinate at the canvas' left edge
+        self._oy = 0.0
+        self._needs_fit = False
+        self._token = None
+        self._results = queue.Queue()
+        self._poll_id = None
+        self._pan_start = None
+        self._message = "SELECT AN IMAGE ON THE LEFT"
+        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<ButtonPress-1>", self._start_node_edit)
+        self.bind("<B1-Motion>", self._drag_node_edit)
+        self.bind("<ButtonRelease-1>", self._end_left_drag)
+        self.bind("<Button-3>", self._remove_node)
+        self.bind("<ButtonPress-2>", self._start_pan)
+        self.bind("<B2-Motion>", self._pan)
+        self.bind("<ButtonRelease-2>", self._end_pan)
+
+    def destroy(self):
+        if self._poll_id:
+            self.after_cancel(self._poll_id)
+        super().destroy()
+
+    # -- loading
+
+    def load(self, path, outline=None):
+        self._token = token = object()
+        self._image = None
+        self._source = None
+        self._outline = []
+        self._path = path
+        self._name = os.path.basename(path)
+        self._message = f"LOADING {self._name} ..."
+        self._redraw()
+        threading.Thread(target=self._load_worker, args=(path, outline, token), daemon=True).start()
+        if self._poll_id is None:
+            self._poll_id = self.after(30, self._poll)
+
+    def _load_worker(self, path, saved_outline, token):
+        try:
+            with Image.open(path) as img:
+                rgba = img.convert("RGBA")
+                rgb = rgba.convert("RGB")
+                outline = saved_outline if saved_outline is not None else sign_model.extract_outline(rgba)
+                result = (rgb, rgba, outline)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            result = exc
+        self._results.put((token, result))
+
+    def _poll(self):
+        self._poll_id = None
+        try:
+            while True:
+                token, result = self._results.get_nowait()
+                if token is not self._token:
+                    continue
+                if isinstance(result, Exception):
+                    self._message = f"CANNOT OPEN {self._name}\n{result}"
+                else:
+                    self._image, self._source, self._outline = result
+                    self._needs_fit = True
+                self._redraw()
+                if self._source is not None:
+                    self._notify_change()
+                return
+        except queue.Empty:
+            self._poll_id = self.after(30, self._poll)
+
+    # -- view math
+
+    def _view_size(self):
+        return max(1, self.winfo_width()), max(1, self.winfo_height())
+
+    def _min_scale(self):
+        w, h = self._view_size()
+        iw, ih = self._image.size
+        return min(w / iw, h / ih, 1.0)
+
+    def _clamp(self):
+        """Keep the scale in range; center axes smaller than the view, otherwise keep the image in view."""
+        w, h = self._view_size()
+        iw, ih = self._image.size
+        self._scale = min(max(self._scale, self._min_scale()), MAX_ZOOM)
+        vw, vh = w / self._scale, h / self._scale
+        self._ox = (iw - vw) / 2 if vw >= iw else min(max(self._ox, 0.0), iw - vw)
+        self._oy = (ih - vh) / 2 if vh >= ih else min(max(self._oy, 0.0), ih - vh)
+
+    def _redraw(self):
+        self.delete("all")
+        w, h = self._view_size()
+        if self._image is None:
+            self.create_text(w // 2, h // 2, text=self._message, fill=FG, font=FONT,
+                             justify="center", width=max(w - 20, 50))
+            return
+        if self._needs_fit and w > 1:
+            self._needs_fit = False
+            self._scale = 0.0  # clamped up to the fit scale
+        self._clamp()
+
+        s = self._scale
+        iw, ih = self._image.size
+        x0, y0 = max(0.0, self._ox), max(0.0, self._oy)
+        x1, y1 = min(iw, self._ox + w / s), min(ih, self._oy + h / s)
+        if x1 > x0 and y1 > y0:
+            size = (max(1, round((x1 - x0) * s)), max(1, round((y1 - y0) * s)))
+            if s >= 2:
+                part = self._image.resize(size, Image.Resampling.NEAREST, box=(x0, y0, x1, y1))
+            else:
+                part = self._image.resize(size, Image.Resampling.BILINEAR, box=(x0, y0, x1, y1),
+                                          reducing_gap=2.0)
+            self._photo = ImageTk.PhotoImage(part, master=self)
+            self.create_image(round((x0 - self._ox) * s), round((y0 - self._oy) * s),
+                              image=self._photo, anchor="nw")
+
+        if self._outline:
+            coords = []
+            for u, v in self._outline:
+                coords.extend(((u * (iw - 1) - self._ox) * s, (v * (ih - 1) - self._oy) * s))
+            self.create_line(*coords, coords[0], coords[1], fill=FG, width=2, joinstyle="round")
+            for x, y in zip(coords[::2], coords[1::2]):
+                self.create_oval(x - 5, y - 5, x + 5, y + 5, fill=BG, outline=FG, width=2)
+
+        info = self.create_text(8, 8, anchor="nw", fill=FG, font=FONT,
+                                text=f"{self._name}  {iw}x{ih}  {s * 100:.0f}%")
+        bx0, by0, bx1, by1 = self.bbox(info)
+        self.create_rectangle(bx0 - 4, by0 - 2, bx1 + 4, by1 + 2, fill=BG, outline=FG)
+        self.tag_raise(info)
+
+    def _image_position(self, event):
+        width, height = self._image.size
+        x = min(max(self._ox + event.x / self._scale, 0), width - 1)
+        y = min(max(self._oy + event.y / self._scale, 0), height - 1)
+        return x / max(width - 1, 1), y / max(height - 1, 1)
+
+    def _node_screen_position(self, point):
+        width, height = self._image.size
+        return ((point[0] * (width - 1) - self._ox) * self._scale,
+                (point[1] * (height - 1) - self._oy) * self._scale)
+
+    def _nearest_node(self, event, radius=10):
+        nearest = None
+        nearest_distance = radius
+        for index, point in enumerate(self._outline):
+            x, y = self._node_screen_position(point)
+            distance = ((event.x - x) ** 2 + (event.y - y) ** 2) ** 0.5
+            if distance <= nearest_distance:
+                nearest, nearest_distance = index, distance
+        return nearest
+
+    def _nearest_edge(self, event, radius=10):
+        for index, start in enumerate(self._outline):
+            end = self._outline[(index + 1) % len(self._outline)]
+            ax, ay = self._node_screen_position(start)
+            bx, by = self._node_screen_position(end)
+            dx, dy = bx - ax, by - ay
+            length_squared = dx * dx + dy * dy
+            if not length_squared:
+                continue
+            t = min(max(((event.x - ax) * dx + (event.y - ay) * dy) / length_squared, 0), 1)
+            x, y = ax + t * dx, ay + t * dy
+            if ((event.x - x) ** 2 + (event.y - y) ** 2) ** 0.5 <= radius:
+                return index, (x, y)
+        return None
+
+    def _start_node_edit(self, event):
+        if self._image is None:
+            return
+        node = self._nearest_node(event)
+        if node is not None:
+            self._drag_node = node
+            return
+        edge = self._nearest_edge(event) if len(self._outline) >= 3 else None
+        if edge is None:
+            self._pan_start = (event.x, event.y)
+            self.configure(cursor="fleur")
+            return
+        edge_index, (x, y) = edge
+        fake_event = type("Point", (), {"x": x, "y": y})()
+        self._outline.insert(edge_index + 1, self._image_position(fake_event))
+        self._drag_node = edge_index + 1
+        self._notify_change()
+        self._redraw()
+
+    def _drag_node_edit(self, event):
+        if self._drag_node is not None:
+            self._outline[self._drag_node] = self._image_position(event)
+            self._notify_change()
+            self._redraw()
+        elif self._pan_start is not None:
+            self._pan(event)
+
+    def _end_left_drag(self, event):
+        self._drag_node = None
+        self._pan_start = None
+        self.configure(cursor="")
+
+    def _remove_node(self, event):
+        if len(self._outline) <= 3:
+            return
+        node = self._nearest_node(event)
+        if node is not None:
+            del self._outline[node]
+            self._notify_change()
+            self._redraw()
+
+    def _notify_change(self):
+        if self._on_change and self._source is not None:
+            self._on_change(self._path, self._source, [list(point) for point in self._outline])
+
+    # -- input
+
+    def scroll(self, event):
+        if self._image is None:
+            return
+        steps = (1 if event.num == 4 else -1) if event.num in (4, 5) else event.delta / 120
+        if event.state & 0x1:  # Shift
+            self._ox -= steps * WHEEL_PAN / self._scale
+        else:
+            self._zoom(ZOOM_STEP ** steps, event.x_root - self.winfo_rootx(),
+                       event.y_root - self.winfo_rooty())
+
+    def _zoom(self, factor, x, y):
+        ix, iy = self._ox + x / self._scale, self._oy + y / self._scale
+        self._scale = min(max(self._scale * factor, self._min_scale()), MAX_ZOOM)
+        self._ox, self._oy = ix - x / self._scale, iy - y / self._scale
+        self._redraw()
+
+    def _start_pan(self, event):
+        self._pan_start = (event.x, event.y)
+        self.configure(cursor="fleur")
+
+    def _pan(self, event):
+        if self._image is None or self._pan_start is None:
+            return
+        px, py = self._pan_start
+        self._pan_start = (event.x, event.y)
+        self._ox -= (event.x - px) / self._scale
+        self._oy -= (event.y - py) / self._scale
+        self._redraw()
+
+    def _end_pan(self, event):
+        self._pan_start = None
+        self.configure(cursor="")
+
+
+# ---------------------------------------------------------------- pages
+
+class ProjectView(tk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        self.projects = Project.list_all()
+
+        tk.Label(self, text="SIGN MODELLER", font=FONT_BIG).pack(anchor="w", padx=24, pady=(24, 4))
+        tk.Label(self, text="Select a project or create a new one.").pack(anchor="w", padx=24)
+        make_separator(self).pack(fill="x", padx=24, pady=12)
+
+        buttons = tk.Frame(self)
+        buttons.pack(fill="x", padx=24, pady=(0, 12))
+        make_button(buttons, "NEW PROJECT", self.new_project).pack(side="left")
+        make_button(buttons, "OPEN", self.open_selected).pack(side="left", padx=8)
+
+        box = tk.Frame(self, highlightthickness=1, highlightbackground=FG)
+        box.pack(fill="both", expand=True, padx=24, pady=(0, 24))
+        tk.Label(box, text=f"{'NAME':<42}LAST OPENED", anchor="w").pack(fill="x", padx=6, pady=(6, 0))
+        make_separator(box).pack(fill="x", padx=6, pady=4)
+        scrollbar = ttk.Scrollbar(box, orient="vertical")
+        self.listbox = tk.Listbox(box, relief="flat", bd=0, highlightthickness=0, activestyle="none",
+                                  yscrollcommand=scrollbar.set)
+        scrollbar.configure(command=self.listbox.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.listbox.pack(side="left", fill="both", expand=True, padx=6, pady=(0, 6))
+        self.listbox.bind("<Double-Button-1>", lambda e: self.open_selected())
+        self.listbox.bind("<Return>", lambda e: self.open_selected())
+
+        if self.projects:
+            for p in self.projects:
+                opened = time.strftime("%Y-%m-%d %H:%M", time.localtime(p.last_opened))
+                self.listbox.insert("end", f"{shorten(p.name, 40):<42}{opened}")
+            self.listbox.selection_set(0)
+            self.listbox.focus_set()
+        else:
+            self.listbox.insert("end", "No projects yet. Click NEW PROJECT to start.")
+
+    def new_project(self):
+        name = PromptDialog(self, "New project", "Project name:").show()
+        if not name:
+            return
+        if not PROJECT_NAME_RE.match(name):
+            show_message(self, "Invalid name",
+                         "Use letters, digits, spaces, '-' or '_' (max 64 characters).")
+            return
+        try:
+            project = Project.create(name)
+        except (OSError, ValueError) as exc:
+            show_message(self, "Error", f"Could not create project:\n{exc}")
+            return
+        self.app.open_project(project)
+
+    def open_selected(self):
+        selection = self.listbox.curselection()
+        if self.projects and selection:
+            self.app.open_project(self.projects[selection[0]])
+
+
+class ImageGroup(tk.Frame):
+    """Titled section showing a slice of one collection's images in a grid."""
+
+    def __init__(self, parent, title, paths, offset, total, loader, blank, width, collapsed, on_toggle,
+                 empty_text, selected, on_select, edited_paths):
+        super().__init__(parent)
+        self._loader = loader
+        self._blank = blank
+        self._width = width
+        self._on_select = on_select
+        self._edited_paths = set(edited_paths)
+        self._names = {}
+        self._thumbs = {}
+        self._cells = []
+        self._columns = 0
+
+        mark = "[+]" if collapsed else "[-]"
+        count = str(total) if len(paths) in (0, total) else f"{offset + 1}-{offset + len(paths)} OF {total}"
+        header = tk.Label(self, text=f"{mark} {title} ({count})", anchor="w", cursor="hand2", padx=6, pady=6)
+        header.pack(fill="x")
+        header.bind("<Button-1>", lambda e: on_toggle())
+        if collapsed:
+            return
+
+        self.body = tk.Frame(self)
+        self.body.pack(fill="x", padx=6, pady=(0, 6))
+        if paths:
+            self._cells = [self._make_cell(p) for p in paths]
+        else:
+            self._cells = [tk.Label(self.body, text=empty_text)]
+        self.set_selected(selected)
+        self.layout(width)
+
+    def set_selected(self, selected):
+        for path, label in self._names.items():
+            label.configure(fg=BG if path == selected else FG, bg=FG if path == selected else BG)
+
+    def set_edited_paths(self, edited_paths):
+        self._edited_paths = set(edited_paths)
+        for path, thumb in self._thumbs.items():
+            thumb.configure(highlightthickness=2 if path in self._edited_paths else 0)
+
+    def _make_cell(self, path):
+        cell = tk.Frame(self.body, cursor="hand2")
+        thumb = tk.Label(cell, image=self._blank, width=PREVIEW_SIZE, height=PREVIEW_SIZE, compound="center",
+                 bd=0, highlightthickness=2 if path in self._edited_paths else 0,
+                 highlightbackground=FG)
+        thumb.pack()
+        name = tk.Label(cell, text=shorten(os.path.basename(path), 9))
+        name.pack(pady=(2, 0), fill="x")
+        self._names[path] = name
+        self._thumbs[path] = thumb
+        for widget in (cell, thumb, name):
+            widget.bind("<Button-1>", lambda e: self._on_select(path))
+
+        def set_thumb(photo):
+            if photo is None:
+                thumb.configure(text="ERR")
+            else:
+                thumb.configure(image=photo)
+
+        self._loader.request(path, set_thumb)
+        return cell
+
+    def _grid(self, i):
+        self._cells[i].grid(row=i // self._columns, column=i % self._columns,
+                            padx=CELL_PAD, pady=CELL_PAD, sticky="nw")
+
+    def layout(self, width):
+        self._width = width
+        if not self._cells:
+            return
+        columns = max(1, (width - 12) // PREVIEW_CELL_WIDTH)
+        if columns == self._columns:
+            return
+        self._columns = columns
+        for i in range(len(self._cells)):
+            self._grid(i)
+
+
+class ImagePanel(tk.Frame):
+    def __init__(self, parent, project, loader, on_select, before_project_write=None):
+        super().__init__(parent)
+        self.project = project
+        self.loader = loader
+        self._on_select = on_select
+        self._before_project_write = before_project_write
+        self._selected = None
+        self._collapsed = set()
+        self._groups = []
+        self._sections = []
+        self._pages = [[]]
+        self._page = 0
+        self._width = 0
+        self._blank = tk.PhotoImage(master=self, width=PREVIEW_SIZE, height=PREVIEW_SIZE)
+
+        actions = (("ADD IMAGES", self.add_images), ("ADD FOLDER", self.add_folder),
+                   ("FETCH FROM WEB", self.fetch_from_web))
+
+        self.toolbar = tk.Frame(self)
+        row = tk.Frame(self.toolbar)
+        row.pack(fill="x", padx=8, pady=8)
+        for text, command in actions:
+            make_button(row, text, command).pack(side="left", padx=(0, 6))
+        make_separator(self.toolbar).pack(fill="x")
+
+        self.empty = tk.Frame(self)
+        tk.Label(self.empty, text="NO IMAGES IN PROJECT").pack(pady=(0, 16))
+        for text, command in actions:
+            make_button(self.empty, text, command, width=20).pack(pady=4)
+
+        self.footer = tk.Frame(self)
+        make_separator(self.footer).pack(fill="x")
+        row = tk.Frame(self.footer)
+        row.pack(fill="x", padx=8, pady=8)
+        make_button(row, "< PREV", lambda: self._go_to(self._page - 1)).pack(side="left")
+        make_button(row, "NEXT >", lambda: self._go_to(self._page + 1)).pack(side="right")
+        self.page_label = tk.Label(row)
+        self.page_label.pack(side="left", expand=True)
+
+        make_separator(self.footer).pack(fill="x")
+        tk.Label(self.footer, text="EDITED SIGNS", anchor="w").pack(fill="x", padx=8, pady=(6, 2))
+        edited_row = tk.Frame(self.footer)
+        edited_row.pack(fill="x", padx=8)
+        self.edited_list = tk.Listbox(edited_row, height=3, relief="flat", bd=0,
+                          highlightthickness=1, highlightbackground=FG,
+                          activestyle="none", exportselection=False)
+        edited_scrollbar = ttk.Scrollbar(edited_row, orient="vertical", command=self.edited_list.yview)
+        self.edited_list.configure(yscrollcommand=edited_scrollbar.set)
+        self.edited_list.pack(side="left", fill="x", expand=True)
+        edited_scrollbar.pack(side="right", fill="y")
+        self.edited_list.bind("<Double-Button-1>", lambda e: self._open_edited_selected())
+        make_button(self.footer, "EXPORT GLB", self.export_edited).pack(anchor="e", padx=8, pady=6)
+        self._edited_paths = []
+
+        self.scroll = ScrollFrame(self, on_width=self._on_width)
+        self.refresh()
+
+    def _on_width(self, width):
+        self._width = width
+        for group in self._groups:
+            group.layout(width)
+
+    def refresh_edited_state(self):
+        edited = set(self.project.edited_images)
+        for group in self._groups:
+            group.set_edited_paths(edited)
+        self._edited_paths = sorted(edited, key=str.lower)
+        self.edited_list.delete(0, "end")
+        for path in self._edited_paths:
+            self.edited_list.insert("end", os.path.basename(path))
+
+    def _open_edited_selected(self):
+        selection = self.edited_list.curselection()
+        if not selection:
+            return
+        path = self._edited_paths[selection[0]]
+        for page, chunks in enumerate(self._pages):
+            if any(path in section[2][start:end] for section, start, end in chunks):
+                self._go_to(page)
+                self.select(path)
+                return
+
+    def export_edited(self):
+        paths = [path for path in self.project.edited_images if os.path.isfile(path)]
+        if not paths:
+            show_message(self, "No edited signs", "Edit a sign before exporting GLB models.")
+            return
+        destination = filedialog.askdirectory(parent=self, title="Export edited GLB signs to",
+                                              mustexist=True)
+        if not destination:
+            return
+
+        used_names = set()
+        replace_all = False
+        exported = 0
+        skipped = 0
+        for path in paths:
+            stem = os.path.splitext(os.path.basename(path))[0]
+            stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._") or "sign"
+            unique_stem = stem
+            suffix = 2
+            while unique_stem.lower() in used_names:
+                unique_stem = f"{stem}_{suffix}"
+                suffix += 1
+            used_names.add(unique_stem.lower())
+            target = os.path.join(destination, unique_stem + ".glb")
+
+            if os.path.exists(target) and not replace_all:
+                choice = ExportConflictDialog(self, os.path.basename(target)).show()
+                if choice == "cancel":
+                    break
+                if choice == "skip":
+                    skipped += 1
+                    continue
+                replace_all = choice == "replace_all"
+
+            try:
+                with Image.open(path) as source:
+                    image = source.convert("RGBA")
+                outline = self.project.shape_for(path)
+                if not outline or len(outline) < 3:
+                    outline = sign_model.extract_outline(image)
+                width_mm, height_mm, _ = self.project.dimensions_for(path, outline, image.size)
+                sign_model.export_sign_glb(
+                    target, image, outline, self.project.thickness, width_mm, height_mm,
+                    self.project.show_bolts)
+                exported += 1
+            except (OSError, ValueError, RuntimeError) as exc:
+                show_message(self, "Export failed", f"Could not export {os.path.basename(path)}:\n{exc}")
+                return
+
+        show_message(self, "Export complete", f"Exported {exported} GLB model(s); skipped {skipped}.")
+
+    def select(self, path):
+        if path == self._selected:
+            return
+        if self._on_select(path) is False:
+            return
+        self._selected = path
+        for group in self._groups:
+            group.set_selected(path)
+
+    def _toggle(self, key):
+        if key in self._collapsed:
+            self._collapsed.discard(key)
+        else:
+            self._collapsed.add(key)
+        self._paginate()
+        page = next(i for i, chunks in enumerate(self._pages) if any(s[0] == key for s, _, _ in chunks))
+        self._go_to(page)
+
+    def _paginate(self):
+        """Split sections into pages of IMAGES_PER_PAGE as (section, start, end) chunks."""
+        pages = [[]]
+        count = 0
+        for section in self._sections:
+            key, _, paths, _ = section
+            if key in self._collapsed or not paths:
+                pages[-1].append((section, 0, 0))
+                continue
+            start = 0
+            while start < len(paths):
+                if count == IMAGES_PER_PAGE:
+                    pages.append([])
+                    count = 0
+                end = min(len(paths), start + IMAGES_PER_PAGE - count)
+                pages[-1].append((section, start, end))
+                count += end - start
+                start = end
+        self._pages = pages
+
+    def _go_to(self, page):
+        if not 0 <= page < len(self._pages):
+            return
+        self._page = page
+        self._render_page()
+
+    def _render_page(self):
+        self.loader.cancel_pending()
+        for child in self.scroll.inner.winfo_children():
+            child.destroy()
+        self._groups = []
+        for i, ((key, title, paths, empty_text), start, end) in enumerate(self._pages[self._page]):
+            if i:
+                make_separator(self.scroll.inner).pack(fill="x")
+            group = ImageGroup(self.scroll.inner, title, paths[start:end], start, len(paths), self.loader,
+                               self._blank, self._width, key in self._collapsed,
+                               lambda k=key: self._toggle(k), empty_text, self._selected, self.select,
+                               self.project.edited_images)
+            group.pack(fill="x")
+            self._groups.append(group)
+        self.scroll.canvas.yview_moveto(0)
+        self.page_label.configure(text=f"PAGE {self._page + 1} / {len(self._pages)}")
+
+    def refresh(self):
+        for child in self.scroll.inner.winfo_children():
+            child.destroy()
+        self._groups = []
+        self.toolbar.pack_forget()
+        self.footer.pack_forget()
+        self.scroll.pack_forget()
+        self.empty.place_forget()
+
+        if not (self.project.images or self.project.folders):
+            self.empty.place(relx=0.5, rely=0.5, anchor="center")
+            return
+
+        self.toolbar.pack(fill="x")
+        self.footer.pack(side="bottom", fill="x")
+        self.scroll.pack(fill="both", expand=True)
+
+        self._sections = []
+        if self.project.images:
+            self._sections.append(("", "IMAGES", list(self.project.images), "(none)"))
+        for folder in self.project.folders:
+            self._sections.append((folder, f"FOLDER {shorten_left(folder, 60)}", list_folder_images(folder),
+                                   "(folder is empty or missing)"))
+        self._paginate()
+        self._page = min(self._page, len(self._pages) - 1)
+        self._render_page()
+        self.refresh_edited_state()
+
+    def _save_and_refresh(self, change):
+        if self._before_project_write and not self._before_project_write():
+            return
+        try:
+            change()
+        except OSError as exc:
+            show_message(self, "Error", f"Could not save project:\n{exc}")
+        self.refresh()
+
+    def add_images(self):
+        patterns = " ".join(f"*{ext}" for ext in IMAGE_EXTS)
+        paths = filedialog.askopenfilenames(parent=self, title="Add images",
+                                            filetypes=[("Images", patterns), ("All files", "*.*")])
+        if paths:
+            self._save_and_refresh(lambda: self.project.add_images(paths))
+
+    def add_folder(self):
+        folder = filedialog.askdirectory(parent=self, title="Add folder", mustexist=True)
+        if folder:
+            self._save_and_refresh(lambda: self.project.add_folder(folder))
+
+    def fetch_from_web(self):
+        dest = WebFetchDialog(self, self.project).show()
+        if dest:
+            self._save_and_refresh(lambda: self.project.add_folder(dest))
+
+
+class Open3DPreview(tk.Frame):
+    """Render a UV-textured Open3D scene into the Tk preview at a reduced update rate."""
+
+    def __init__(self, parent, thickness=DEFAULT_SIGN_THICKNESS, on_thickness_change=None,
+                 on_dimensions_change=None, show_bolts=True, on_bolts_change=None):
+        super().__init__(parent, bg=BG)
+        self._thickness = min(max(float(thickness), MIN_SIGN_THICKNESS), MAX_SIGN_THICKNESS)
+        self._on_thickness_change = on_thickness_change
+        self._on_dimensions_change = on_dimensions_change
+        self._show_bolts = bool(show_bolts)
+        self._on_bolts_change = on_bolts_change
+        self._width_mm = DEFAULT_SIGN_WIDTH
+        self._height_mm = DEFAULT_SIGN_WIDTH
+        self._linked = True
+        self._aspect_ratio = 1.0
+        controls = tk.Frame(self, bg=BG)
+        controls.pack(fill="x", padx=8, pady=6)
+        tk.Label(controls, text="WIDTH (MM)", bg=BG, fg=FG).pack(side="left", padx=(0, 6))
+        self._width_entry = make_entry(controls, width=8, justify="right")
+        self._width_entry.pack(side="left", ipady=3)
+        self._width_entry.bind("<Return>", lambda e: self._commit_dimension("width"))
+        self._width_entry.bind("<FocusOut>", lambda e: self._commit_dimension("width"))
+        self._link_button = make_button(controls, "LINKED", self._toggle_link)
+        self._link_button.pack(side="left", padx=6)
+        tk.Label(controls, text="HEIGHT (MM)", bg=BG, fg=FG).pack(side="left", padx=(0, 6))
+        self._height_entry = make_entry(controls, width=8, justify="right")
+        self._height_entry.pack(side="left", ipady=3)
+        self._height_entry.bind("<Return>", lambda e: self._commit_dimension("height"))
+        self._height_entry.bind("<FocusOut>", lambda e: self._commit_dimension("height"))
+        tk.Label(controls, text="THICKNESS (MM)", bg=BG, fg=FG).pack(side="left", padx=(0, 8))
+        self._thickness_entry = make_entry(controls, width=8, justify="right")
+        self._thickness_entry.pack(side="left", ipady=3)
+        self._set_thickness_text()
+        self._set_dimension_text()
+        self._thickness_entry.bind("<Return>", self._commit_thickness)
+        self._thickness_entry.bind("<FocusOut>", self._commit_thickness)
+        self._bolts_var = tk.BooleanVar(self, value=self._show_bolts)
+        tk.Checkbutton(controls, text="POLE BOLTS", variable=self._bolts_var,
+                   command=self._toggle_bolts, bg=BG, fg=FG, activebackground=BG,
+                   activeforeground=FG, selectcolor=BG, relief="flat", bd=0,
+                   highlightthickness=0).pack(side="left", padx=(10, 0))
+        self._canvas = tk.Canvas(self, bg=BG, bd=0, highlightthickness=0)
+        self._canvas.pack(fill="both", expand=True)
+        self._canvas.bind("<Configure>", lambda e: self._show_frame())
+        self._image = None
+        self._outline = None
+        self._frame = None
+        self._photo = None
+        self._after_id = None
+        self._camera_after_id = None
+        self._error = None
+        self._app = None
+        self._window = None
+        self._widget = None
+        self._scene = None
+        self._reset_camera = True
+        self._drag_origin = None
+        self._orbit_yaw = math.atan2(0.6, 2.8)
+        self._orbit_pitch = math.atan2(0.8, math.hypot(0.6, 2.8))
+        self._camera_distance = 1500.0
+        self._max_camera_distance = 50000.0
+        self._canvas.create_text(20, 20, anchor="nw", fill=FG, font=FONT, text="SELECT AN IMAGE TO PREVIEW")
+        self.after(100, self._initialize)
+        self._canvas.bind("<ButtonPress-1>", self._start_orbit)
+        self._canvas.bind("<B1-Motion>", self._orbit)
+        self._canvas.bind("<ButtonRelease-1>", lambda e: setattr(self, "_drag_origin", None))
+
+    def _set_thickness_text(self):
+        self._thickness_entry.delete(0, "end")
+        self._thickness_entry.insert(0, f"{self._thickness:.3f}")
+
+    def _commit_thickness(self, event=None):
+        try:
+            value = float(self._thickness_entry.get().strip())
+        except ValueError:
+            self._set_thickness_text()
+            return
+        if not math.isfinite(value) or not MIN_SIGN_THICKNESS <= value <= MAX_SIGN_THICKNESS:
+            self._set_thickness_text()
+            return
+        changed = not math.isclose(value, self._thickness)
+        self._thickness = value
+        self._set_thickness_text()
+        if not changed:
+            return
+        if self._on_thickness_change:
+            self._on_thickness_change(value)
+        if self._image is not None:
+            self.request(self._image, self._outline)
+
+    def _toggle_bolts(self):
+        self._show_bolts = bool(self._bolts_var.get())
+        if self._on_bolts_change:
+            self._on_bolts_change(self._show_bolts)
+        if self._image is not None:
+            self.request(self._image, self._outline)
+
+    def _set_dimension_text(self):
+        self._width_entry.delete(0, "end")
+        self._width_entry.insert(0, f"{self._width_mm:.1f}")
+        self._height_entry.delete(0, "end")
+        self._height_entry.insert(0, f"{self._height_mm:.1f}")
+        self._link_button.label.configure(text="LINKED" if self._linked else "UNLINKED")
+
+    def _commit_dimension(self, axis):
+        entry = self._width_entry if axis == "width" else self._height_entry
+        try:
+            value = float(entry.get().strip())
+        except ValueError:
+            self._set_dimension_text()
+            return
+        if not math.isfinite(value) or not MIN_SIGN_DIMENSION <= value <= MAX_SIGN_DIMENSION:
+            self._set_dimension_text()
+            return
+        if axis == "width":
+            self._width_mm = value
+            if self._linked:
+                self._height_mm = value * self._aspect_ratio
+        else:
+            self._height_mm = value
+            if self._linked:
+                self._width_mm = value / self._aspect_ratio
+        self._aspect_ratio = self._height_mm / self._width_mm
+        self._set_dimension_text()
+        self._dimensions_changed()
+
+    def _toggle_link(self):
+        self._linked = not self._linked
+        self._aspect_ratio = self._height_mm / self._width_mm
+        self._set_dimension_text()
+        self._dimensions_changed()
+
+    def _dimensions_changed(self):
+        if self._on_dimensions_change:
+            self._on_dimensions_change(self._width_mm, self._height_mm, self._linked)
+        if self._image is not None:
+            self._reset_camera = True
+            self.request(self._image, self._outline)
+
+    def _initialize(self):
+        global _O3D_GUI_INITIALIZED
+        if not self.winfo_exists():
+            return
+        try:
+            self._app = o3d.visualization.gui.Application.instance
+            if not _O3D_GUI_INITIALIZED:
+                self._app.initialize()
+                _O3D_GUI_INITIALIZED = True
+            self._window = self._app.create_window("Sign Modeller Internal Preview", 1280, 720)
+            self._widget = o3d.visualization.gui.SceneWidget()
+            self._scene = o3d.visualization.rendering.Open3DScene(self._window.renderer)
+            self._widget.scene = self._scene
+            self._window.add_child(self._widget)
+            self._widget.frame = self._window.content_rect
+            self._window.set_on_layout(self._layout_scene)
+            self._window.show(False)
+            self._app.run_one_tick()
+        except Exception as exc:
+            self._error = str(exc)
+            self._show_message(f"3D PREVIEW UNAVAILABLE\n{self._error}")
+            return
+        if self._image is not None:
+            self.request(self._image, self._outline)
+
+    def request(self, image, outline, width_mm=None, height_mm=None, linked=None):
+        image_changed = image is not self._image
+        if image is not self._image:
+            self._reset_camera = True
+        self._image = image
+        self._outline = [list(point) for point in outline]
+        if width_mm is not None and height_mm is not None:
+            if not image_changed and (width_mm != self._width_mm or height_mm != self._height_mm):
+                self._reset_camera = True
+            self._width_mm = width_mm
+            self._height_mm = height_mm
+            self._linked = bool(linked)
+            self._aspect_ratio = height_mm / width_mm
+            self._set_dimension_text()
+        if self._after_id is None:
+            self._after_id = self.after(350, self._render)
+
+    def _render(self):
+        self._after_id = None
+        if self._scene is None:
+            if not self._error:
+                self._show_message("STARTING 3D PREVIEW ...")
+            return
+        if self._image is None or len(self._outline or []) < 3:
+            self._show_message("NO VALID SIGN OUTLINE")
+            return
+        try:
+            front, back, sides, texture = sign_model.create_extruded_meshes(
+                self._image, self._outline, depth=self._thickness,
+                width_mm=self._width_mm, height_mm=self._height_mm)
+            scene = self._scene
+            reset_camera = self._reset_camera
+            scene.clear_geometry()
+            front_material = o3d.visualization.rendering.MaterialRecord()
+            front_material.shader = "defaultLit"
+            front_material.albedo_img = texture
+            front_material.base_color = (1.0, 1.0, 1.0, 1.0)
+            front_material.base_metallic = 0.05
+            front_material.base_roughness = 0.28
+            front_material.base_reflectance = 0.55
+            front_material.base_clearcoat = 0.3
+            front_material.base_clearcoat_roughness = 0.2
+            side_material = o3d.visualization.rendering.MaterialRecord()
+            side_material.shader = "defaultLit"
+            side_material.base_color = (1.0, 1.0, 1.0, 1.0)
+            side_material.base_metallic = 0.18
+            side_material.base_roughness = 0.48
+            side_material.base_reflectance = 0.5
+            scene.add_geometry("sign-back", back, side_material)
+            scene.add_geometry("sign-sides", sides, side_material)
+            scene.add_geometry("sign-front", front, front_material)
+            if self._show_bolts:
+                bolt_mesh, bolt_texture = sign_model.create_pole_bolts(
+                    self._width_mm, self._height_mm, self._thickness)
+                bolt_material = o3d.visualization.rendering.MaterialRecord()
+                bolt_material.shader = "defaultLitTransparency"
+                bolt_material.albedo_img = bolt_texture
+                bolt_material.base_color = (1.0, 1.0, 1.0, 1.0)
+                bolt_material.base_metallic = 0.35
+                bolt_material.base_roughness = 0.3
+                bolt_material.base_reflectance = 0.55
+                bolt_material.has_alpha = True
+                scene.add_geometry("pole-bolts", bolt_mesh, bolt_material)
+            scene.set_lighting(
+                o3d.visualization.rendering.Open3DScene.LightingProfile.MED_SHADOWS,
+                np.asarray([0.0, 1.0, -0.3], dtype=np.float32))
+            bounds = front.get_axis_aligned_bounding_box()
+            bounds += back.get_axis_aligned_bounding_box()
+            bounds += sides.get_axis_aligned_bounding_box()
+            center = bounds.get_center()
+            if reset_camera:
+                self._orbit_yaw = math.atan2(0.6, 2.8)
+                self._orbit_pitch = math.atan2(0.8, math.hypot(0.6, 2.8))
+                aspect = max(self._canvas.winfo_width(), 1) / max(self._canvas.winfo_height(), 1)
+                fit_extent = max(bounds.get_extent()[2], bounds.get_extent()[0] / aspect)
+                self._camera_distance = max(fit_extent / (2 * math.tan(math.radians(22.5)) * 0.82), 0.2)
+                self._max_camera_distance = max(fit_extent * 100.0, self._camera_distance * 2)
+                self._reset_camera = False
+            self._widget.setup_camera(45.0, bounds, center.astype(np.float32))
+            self._apply_orbit(center)
+            self._app.run_one_tick()
+            self._capture_frame()
+        except (ValueError, RuntimeError, tk.TclError, AttributeError) as exc:
+            self._show_message(f"CANNOT RENDER SIGN\n{exc}")
+
+    def _layout_scene(self, layout_context):
+        if self._window is not None and self._widget is not None:
+            self._widget.frame = self._window.content_rect
+
+    def _start_orbit(self, event):
+        if self._scene is not None:
+            self._drag_origin = (event.x, event.y)
+
+    def _orbit(self, event):
+        if self._scene is None or self._drag_origin is None:
+            return
+        previous_x, previous_y = self._drag_origin
+        delta_x, delta_y = event.x - previous_x, event.y - previous_y
+        self._drag_origin = (event.x, event.y)
+        self._orbit_yaw -= delta_x * ORBIT_SENSITIVITY * (2 * math.pi / 640)
+        self._orbit_pitch = min(max(
+            self._orbit_pitch + delta_y * ORBIT_SENSITIVITY * (2 * math.pi / 360),
+            math.radians(-89)), math.radians(89))
+        self._apply_orbit()
+        self._schedule_camera_capture()
+
+    def _apply_orbit(self, center=None):
+        if self._widget is None or self._image is None:
+            return
+        center = np.asarray(center if center is not None else [0.0, 0.0, 0.0], dtype=np.float32)
+        cos_pitch = math.cos(self._orbit_pitch)
+        sin_pitch = math.sin(self._orbit_pitch)
+        sin_yaw = math.sin(self._orbit_yaw)
+        cos_yaw = math.cos(self._orbit_yaw)
+        front = np.array([cos_pitch * sin_yaw, -cos_pitch * cos_yaw, sin_pitch])
+        up = np.array([-sin_pitch * sin_yaw, sin_pitch * cos_yaw, cos_pitch])
+        eye = center + front.astype(np.float32) * self._camera_distance
+        self._widget.scene.camera.look_at(center, eye, up.astype(np.float32))
+
+    def scroll(self, event):
+        if self._scene is None:
+            return
+        steps = (1 if event.num == 4 else -1) if event.num in (4, 5) else event.delta / 120
+        self._camera_distance = min(max(self._camera_distance * (1.12 ** -steps), 0.2),
+                        self._max_camera_distance)
+        self._apply_orbit()
+        self._schedule_camera_capture()
+
+    def _schedule_camera_capture(self):
+        if self._camera_after_id is None:
+            self._camera_after_id = self.after(50, self._capture_frame)
+
+    def _capture_frame(self):
+        if self._camera_after_id:
+            self.after_cancel(self._camera_after_id)
+            self._camera_after_id = None
+        if self._app is None or self._scene is None:
+            return
+        self._app.run_one_tick()
+        width = max(640, min(2048, self._canvas.winfo_width() * 2))
+        height = max(360, min(2048, self._canvas.winfo_height() * 2))
+        camera = self._widget.scene.camera
+        extent = self._scene.bounding_box.get_extent()
+        near = max(0.01, self._camera_distance * 0.001)
+        far = max(near + 1.0, self._camera_distance + float(np.max(extent)) * 10.0)
+        camera.set_projection(45.0, width / height, near, far,
+                      o3d.visualization.rendering.Camera.FovType.Vertical)
+        pixels = np.asarray(self._app.render_to_image(self._scene, width, height))
+        if np.issubdtype(pixels.dtype, np.floating):
+            pixels = pixels * 255 if pixels.max(initial=0) <= 1 else pixels
+        self._frame = Image.fromarray(np.uint8(np.clip(pixels, 0, 255)))
+        self._show_frame()
+
+    def _show_message(self, message):
+        self._canvas.delete("all")
+        self._canvas.create_text(max(self._canvas.winfo_width() // 2, 1),
+                                 max(self._canvas.winfo_height() // 2, 1),
+                                 text=message, fill=FG, font=FONT, justify="center",
+                                 width=max(self._canvas.winfo_width() - 24, 80))
+
+    def _show_frame(self):
+        if self._frame is None:
+            return
+        width, height = max(self._canvas.winfo_width(), 1), max(self._canvas.winfo_height(), 1)
+        frame = self._frame.copy()
+        frame.thumbnail((width, height), Image.Resampling.LANCZOS)
+        self._photo = ImageTk.PhotoImage(frame, master=self._canvas)
+        self._canvas.delete("all")
+        self._canvas.create_image(width // 2, height // 2, image=self._photo, anchor="center")
+
+    def destroy(self):
+        if self._after_id:
+            self.after_cancel(self._after_id)
+        if self._camera_after_id:
+            self.after_cancel(self._camera_after_id)
+        if self._window is not None:
+            self._window.close()
+            self._app.run_one_tick()
+            self._window = None
+            self._widget = None
+            self._scene = None
+        super().destroy()
+
+
+class SignEditor(tk.Frame):
+    SIGN_DATA_KEYS = ("shapes", "dimensions", "thickness", "thickness_unit", "show_bolts",
+                      "edited_images")
+
+    def __init__(self, parent, app, project):
+        super().__init__(parent)
+        self.loader = app.thumbnails
+        self.project = project
+        self._active_path = None
+        self._loading_image = False
+        self._dirty = False
+        self._saved_sign_state = self._capture_sign_state()
+
+        top = tk.Frame(self)
+        top.pack(fill="x", padx=8, pady=8)
+        make_button(top, "< PROJECTS", self.return_to_projects).pack(side="left")
+        tk.Label(top, text=f"PROJECT: {project.name}").pack(side="left", padx=12)
+        self._save_status = tk.Label(top, text="SAVED", anchor="e")
+        self._save_status.pack(side="right", padx=(10, 0))
+        make_button(top, "SAVE", self.save_sign).pack(side="right")
+        make_separator(self).pack(fill="x")
+
+        paned = tk.PanedWindow(self, orient="horizontal", bg=FG, bd=0, sashwidth=3,
+                               sashrelief="flat", showhandle=False)
+        paned.pack(fill="both", expand=True)
+
+        modelling = tk.PanedWindow(paned, orient="vertical", bg=FG, bd=0, sashwidth=3,
+                                   sashrelief="flat", showhandle=False)
+        self.canvas_view = ImageCanvas(modelling, self._shape_changed)
+        self.model_preview = Open3DPreview(modelling, project.thickness, self._thickness_changed,
+                                           self._dimensions_changed, project.show_bolts,
+                                           self._bolts_changed)
+        modelling.add(self.canvas_view, minsize=120, height=480, stretch="always")
+        modelling.add(self.model_preview, minsize=80, stretch="always")
+
+        self.image_panel = ImagePanel(paned, project, self.loader, self._load_image,
+                          self._resolve_unsaved)
+        paned.add(self.image_panel, minsize=260, width=480, stretch="always")
+        paned.add(modelling, minsize=260, stretch="always")
+
+    def _load_image(self, path):
+        path = os.path.abspath(path)
+        if path == self._active_path:
+            return True
+        if not self._resolve_unsaved(reload_current=False):
+            return False
+        self._active_path = path
+        self._loading_image = True
+        self.canvas_view.load(path, self.project.shape_for(path))
+        return True
+
+    def _shape_changed(self, path, image, outline):
+        self.project.set_shape(path, outline)
+        width_mm, height_mm, linked = self.project.dimensions_for(path, outline, image.size)
+        self.model_preview.request(image, outline, width_mm, height_mm, linked)
+        if self._loading_image:
+            self._loading_image = False
+        else:
+            self._mark_sign_edited(path)
+            self._mark_unsaved()
+
+    def _thickness_changed(self, thickness):
+        self.project.data["thickness"] = thickness
+        self.project.data["thickness_unit"] = "mm"
+        self._mark_sign_edited()
+        self._mark_unsaved()
+
+    def _dimensions_changed(self, width_mm, height_mm, linked):
+        if self._active_path is None:
+            return
+        self.project.set_dimensions(self._active_path, width_mm, height_mm, linked)
+        self._mark_sign_edited()
+        self._mark_unsaved()
+
+    def _bolts_changed(self, show_bolts):
+        self.project.data["show_bolts"] = show_bolts
+        self._mark_sign_edited()
+        self._mark_unsaved()
+
+    def _mark_sign_edited(self, path=None):
+        path = os.path.abspath(path or self._active_path) if path or self._active_path else None
+        if path is None:
+            return
+        if path not in self.project.edited_images:
+            self.project.edited_images.append(path)
+            self.image_panel.refresh_edited_state()
+
+    def _capture_sign_state(self):
+        return {key: copy.deepcopy(self.project.data.get(key)) for key in self.SIGN_DATA_KEYS}
+
+    def _mark_unsaved(self):
+        self._dirty = True
+        self._save_status.configure(text="UNSAVED")
+
+    def save_sign(self):
+        try:
+            self.project.save()
+        except OSError as exc:
+            show_message(self, "Save failed", f"Could not save project:\n{exc}")
+            return False
+        self._saved_sign_state = self._capture_sign_state()
+        self._dirty = False
+        self._save_status.configure(text="SAVED")
+        return True
+
+    def _restore_saved_sign_state(self):
+        for key, value in self._saved_sign_state.items():
+            self.project.data[key] = copy.deepcopy(value)
+        self._dirty = False
+        self._save_status.configure(text="SAVED")
+        self.image_panel.refresh_edited_state()
+
+    def _resolve_unsaved(self, reload_current=True):
+        if not self._dirty:
+            return True
+        choice = UnsavedChangesDialog(self).show()
+        if choice == "save":
+            return self.save_sign()
+        if choice != "discard":
+            return False
+        self._restore_saved_sign_state()
+        if reload_current and self._active_path:
+            self._loading_image = True
+            self.canvas_view.load(self._active_path, self.project.shape_for(self._active_path))
+        return True
+
+    def return_to_projects(self):
+        if self._resolve_unsaved(reload_current=False):
+            self.master.winfo_toplevel().show_projects()
+
+    def destroy(self):
+        self.loader.cancel_pending()
+        super().destroy()
+
+
+# ---------------------------------------------------------------- web fetch
+
+class WebFetchDialog(Modal):
+    def __init__(self, parent, project):
+        super().__init__(parent, "Fetch images from web", size=(900, 650))
+        self.minsize(600, 400)
+        self.project = project
+        self._items = []
+        self._queue = queue.Queue()
+        self._token = threading.Event()
+        self._total = 0
+        self._columns = 1
+        self._auto_dest = None
+
+        row = tk.Frame(self)
+        row.pack(fill="x", padx=12, pady=(12, 6))
+        tk.Label(row, text="URL     ").pack(side="left")
+        self.url_entry = make_entry(row)
+        self.url_entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 8))
+        self.url_entry.bind("<Return>", lambda e: self.start_fetch())
+        tk.Label(row, text="MAX").pack(side="left", padx=(0, 4))
+        self.max_entry = make_entry(row, width=6, justify="right")
+        self.max_entry.insert(0, str(MAX_WEB_IMAGES))
+        self.max_entry.pack(side="left", ipady=4, padx=(0, 8))
+        self.max_entry.bind("<Return>", lambda e: self.start_fetch())
+        make_button(row, "FETCH", self.start_fetch).pack(side="left")
+
+        self.skip_duplicates = True
+        self.dup_toggle = tk.Label(self, anchor="w", cursor="hand2")
+        self.dup_toggle.pack(fill="x", padx=12, pady=(0, 6))
+        self.dup_toggle.bind("<Button-1>", lambda e: self._toggle_duplicates())
+        self._refresh_dup_toggle()
+
+        self.status = tk.Label(self, anchor="w", text="Enter a webpage URL and press FETCH.")
+        self.status.pack(fill="x", padx=12)
+
+        row = tk.Frame(self)
+        row.pack(fill="x", padx=12, pady=6)
+        make_button(row, "SELECT ALL", lambda: self._select_all(True)).pack(side="left")
+        make_button(row, "SELECT NONE", lambda: self._select_all(False)).pack(side="left", padx=8)
+        self.count_label = tk.Label(row)
+        self.count_label.pack(side="right")
+
+        make_separator(self).pack(fill="x", padx=12)
+        bottom = tk.Frame(self)
+        bottom.pack(side="bottom", fill="x", padx=12, pady=12)
+        make_button(bottom, "CANCEL", self.cancel).pack(side="right")
+        make_button(bottom, "SAVE SELECTED", self.save).pack(side="right", padx=(0, 8))
+
+        row = tk.Frame(self)
+        row.pack(side="bottom", fill="x", padx=12, pady=(6, 0))
+        tk.Label(row, text="SAVE TO ").pack(side="left")
+        self.dest_entry = make_entry(row)
+        self.dest_entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 8))
+        make_button(row, "BROWSE", self.browse).pack(side="left")
+        make_separator(self).pack(side="bottom", fill="x", padx=12)
+
+        self.grid_area = ScrollFrame(self, on_width=self._layout)
+        self.grid_area.pack(fill="both", expand=True, padx=12, pady=6)
+
+        self._update_count()
+        self.after_idle(self.url_entry.focus_set)
+        self._poll_id = self.after(100, self._poll)
+
+    def destroy(self):
+        self._token.set()
+        self.after_cancel(self._poll_id)
+        super().destroy()
+
+    # -- fetching
+
+    def _toggle_duplicates(self):
+        self.skip_duplicates = not self.skip_duplicates
+        self._refresh_dup_toggle()
+
+    def _refresh_dup_toggle(self):
+        mark = "x" if self.skip_duplicates else " "
+        self.dup_toggle.configure(text=f"[{mark}] SKIP DUPLICATES OF DIFFERENT RESOLUTIONS (KEEP LARGEST)")
+
+    def start_fetch(self):
+        url = self.url_entry.get().strip()
+        if not url:
+            return
+        if "://" not in url:
+            url = "https://" + url
+        if not fetcher.is_http_url(url):
+            self.status.configure(text="Only http(s) URLs are supported.")
+            return
+        limit_text = self.max_entry.get().strip()
+        if not limit_text.isdigit() or not 1 <= int(limit_text) <= MAX_WEB_IMAGES_LIMIT:
+            self.status.configure(text=f"MAX must be a whole number from 1 to {MAX_WEB_IMAGES_LIMIT}.")
+            return
+        limit = int(limit_text)
+
+        self._token.set()
+        self._token = threading.Event()
+        for item in self._items:
+            item["cell"].destroy()
+        self._items = []
+        self._total = 0
+        self._update_count()
+
+        host = re.sub(r"[^A-Za-z0-9._-]", "_", urlparse(url).netloc) or "web"
+        default_dest = os.path.join(self.project.path, "images", host)
+        current = self.dest_entry.get().strip()
+        if not current or current == self._auto_dest:
+            self.dest_entry.delete(0, "end")
+            self.dest_entry.insert(0, default_dest)
+            self._auto_dest = default_dest
+
+        self.status.configure(text=f"Loading {url} ...")
+        threading.Thread(target=self._fetch_worker,
+                         args=(url, limit, self.skip_duplicates, self._token, self._queue),
+                         daemon=True).start()
+
+    @staticmethod
+    def _fetch_worker(url, limit, skip_duplicates, token, out):
+        try:
+            found = fetcher.find_image_urls(url, skip_resolution_duplicates=skip_duplicates)
+        except DOWNLOAD_ERRORS as exc:
+            out.put((token, "error", f"Could not load page: {exc}"))
+            return
+        urls = found[:limit]
+        out.put((token, "found", (len(urls), len(found))))
+        for i, image_url in enumerate(urls, 1):
+            if token.is_set():
+                return
+            try:
+                data = fetcher.download_image(image_url)
+                with Image.open(BytesIO(data)) as img:
+                    ext = PIL_FORMAT_EXTS.get(img.format)
+                    size = img.size
+                    img.thumbnail((THUMB_SIZE, THUMB_SIZE))
+                    thumb = img.convert("RGBA")
+            except DOWNLOAD_ERRORS:
+                ext = None
+            if ext:
+                out.put((token, "image", {"url": image_url, "data": data, "ext": ext,
+                                          "size": size, "thumb": thumb}))
+            out.put((token, "progress", i))
+        out.put((token, "done", None))
+
+    def _poll(self):
+        try:
+            while True:
+                token, kind, payload = self._queue.get_nowait()
+                if token is not self._token:
+                    continue
+                if kind == "error":
+                    self.status.configure(text=payload)
+                elif kind == "found":
+                    self._total, available = payload
+                    note = f" (limited to {self._total} by MAX)" if available > self._total else ""
+                    self.status.configure(text=f"Found {available} candidate images{note}. Downloading ...")
+                elif kind == "image":
+                    self._add_item(payload)
+                elif kind == "progress":
+                    self.status.configure(text=f"Downloading {payload}/{self._total} ...")
+                elif kind == "done":
+                    self.status.configure(
+                        text=f"Done. {len(self._items)} images available. Click an image to toggle it.")
+        except queue.Empty:
+            pass
+        self._poll_id = self.after(100, self._poll)
+
+    # -- selection grid
+
+    def _add_item(self, payload):
+        item = dict(payload, selected=True)
+        item["photo"] = ImageTk.PhotoImage(item.pop("thumb"), master=self)
+        cell = tk.Frame(self.grid_area.inner, bd=0, highlightthickness=2, cursor="hand2")
+        thumb = tk.Label(cell, image=item["photo"], width=THUMB_SIZE, height=THUMB_SIZE)
+        thumb.pack(padx=2, pady=2)
+        name = os.path.basename(urlparse(item["url"]).path) or "image"
+        label = tk.Label(cell, justify="left", anchor="w")
+        label.pack(fill="x", padx=2, pady=(0, 2))
+        item.update(cell=cell, label=label, name=shorten(name, 16))
+        for widget in (cell, thumb, label):
+            widget.bind("<Button-1>", lambda e, it=item: self._toggle(it))
+        self._items.append(item)
+        self._refresh_item(item)
+        self._place(len(self._items) - 1)
+        self._update_count()
+
+    def _refresh_item(self, item):
+        mark = "x" if item["selected"] else " "
+        w, h = item["size"]
+        item["cell"].configure(highlightbackground=FG if item["selected"] else BG,
+                               highlightcolor=FG if item["selected"] else BG)
+        item["label"].configure(text=f"[{mark}] {w}x{h}\n{item['name']}")
+
+    def _toggle(self, item):
+        item["selected"] = not item["selected"]
+        self._refresh_item(item)
+        self._update_count()
+
+    def _select_all(self, selected):
+        for item in self._items:
+            item["selected"] = selected
+            self._refresh_item(item)
+        self._update_count()
+
+    def _update_count(self):
+        selected = sum(1 for it in self._items if it["selected"])
+        self.count_label.configure(text=f"{selected}/{len(self._items)} SELECTED")
+
+    def _place(self, index):
+        self._items[index]["cell"].grid(row=index // self._columns, column=index % self._columns,
+                                        padx=CELL_PAD, pady=CELL_PAD, sticky="nw")
+
+    def _layout(self, width):
+        columns = max(1, width // CELL_WIDTH)
+        if columns == self._columns:
+            return
+        self._columns = columns
+        for i in range(len(self._items)):
+            self._place(i)
+
+    # -- saving
+
+    def browse(self):
+        initial = self.dest_entry.get().strip() or self.project.path
+        while initial and not os.path.isdir(initial):
+            parent = os.path.dirname(initial)
+            initial = parent if parent != initial else ""
+        folder = filedialog.askdirectory(parent=self, title="Save images to", initialdir=initial or None)
+        if folder:
+            self.dest_entry.delete(0, "end")
+            self.dest_entry.insert(0, folder)
+
+    def save(self):
+        selected = [it for it in self._items if it["selected"]]
+        if not selected:
+            show_message(self, "Nothing selected", "Select at least one image to save.")
+            return
+        dest = self.dest_entry.get().strip()
+        if not dest:
+            show_message(self, "No folder", "Choose a folder to save the images in.")
+            return
+        dest = os.path.abspath(dest)
+        try:
+            fetcher.save_images([(it["url"], it["data"], it["ext"]) for it in selected], dest)
+        except OSError as exc:
+            show_message(self, "Error", f"Could not save images:\n{exc}")
+            return
+        self.result = dest
+        self.destroy()
+
+
+# ---------------------------------------------------------------- app
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Sign Modeller")
+        self.geometry("1200x800")
+        self.minsize(800, 500)
+        self.configure(bg=BG)
+        setup_theme(self)
+        self.protocol("WM_DELETE_WINDOW", self._close_app)
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind_all(sequence, on_mousewheel)
+        os.makedirs(PROJECTS_DIR, exist_ok=True)
+        # App-wide so reopening a project reuses already decoded thumbnails.
+        self.thumbnails = ThumbnailLoader(self, PREVIEW_SIZE)
+        self._page = None
+        self.show_projects()
+
+    def _show(self, page):
+        if self._page is not None:
+            self._page.destroy()
+        self._page = page
+        page.pack(fill="both", expand=True)
+
+    def show_projects(self):
+        self._show(ProjectView(self, self))
+
+    def open_project(self, project):
+        try:
+            project.touch()
+        except OSError as exc:
+            show_message(self, "Error", f"Could not open project:\n{exc}")
+            return
+        self._show(SignEditor(self, self, project))
+
+    def _close_app(self):
+        if isinstance(self._page, SignEditor) and not self._page._resolve_unsaved(reload_current=False):
+            return
+        self.destroy()
