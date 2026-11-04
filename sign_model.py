@@ -9,6 +9,7 @@ from PIL import Image
 from skimage.measure import approximate_polygon, find_contours
 
 MODEL_WIDTH_MM = 1000.0
+MM_PER_3D_UNIT = 1000.0
 POLE_BOLT_TEXTURE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "pole_bolt.png")
 _POLE_BOLT_TEXTURE = None
 
@@ -107,7 +108,7 @@ def _triangulate(points):
 
 
 def create_extruded_meshes(image, outline, depth=4.0, width_mm=MODEL_WIDTH_MM, height_mm=None):
-    """Build a dimensioned sign with a UV-textured front and solid-color back/sides."""
+    """Build sign meshes in meters from millimeter dimensions, with a UV-textured front."""
     if len(outline) < 3:
         raise ValueError("The sign outline needs at least three nodes.")
 
@@ -179,11 +180,13 @@ def create_extruded_meshes(image, outline, depth=4.0, width_mm=MODEL_WIDTH_MM, h
     sides.vertex_colors = o3d.utility.Vector3dVector(
         np.tile(side_color, (len(side_vertices), 1)))
     sides.compute_vertex_normals()
+    for mesh in (front, back, sides):
+        mesh.scale(1.0 / MM_PER_3D_UNIT, center=(0.0, 0.0, 0.0))
     return front, back, sides, texture
 
 
 def create_pole_bolts(width_mm, height_mm, depth, bolt_size_mm=20.0, edge_offset_mm=50.0):
-    """Create two front-facing, textured bolt quads centered 50 mm from the sign ends."""
+    """Create bolt meshes in meters, centered 50 mm from the sign ends."""
     global _POLE_BOLT_TEXTURE
     if _POLE_BOLT_TEXTURE is None:
         with Image.open(POLE_BOLT_TEXTURE_PATH) as image:
@@ -214,6 +217,7 @@ def create_pole_bolts(width_mm, height_mm, depth, bolt_size_mm=20.0, edge_offset
     bolts.triangle_uvs = o3d.utility.Vector2dVector(np.asarray(uvs, dtype=np.float64))
     bolts.textures = [_POLE_BOLT_TEXTURE]
     bolts.compute_vertex_normals()
+    bolts.scale(1.0 / MM_PER_3D_UNIT, center=(0.0, 0.0, 0.0))
     return bolts, _POLE_BOLT_TEXTURE
 
 

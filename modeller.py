@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 import numpy as np
 import open3d as o3d
-from PIL import Image, ImageTk
+from PIL import Image, ImageOps, ImageTk
 
 import fetch_images_on_site as fetcher
 import sign_model
@@ -168,6 +168,7 @@ class Project:
         self.data.setdefault("folders", [])
         self.data.setdefault("shapes", {})
         self.data.setdefault("dimensions", {})
+        self.data.setdefault("sign_settings", {})
         self.data.setdefault("show_bolts", True)
         self.data.setdefault("edited_images", [])
         if self.data.get("thickness_unit") != "mm":
@@ -202,8 +203,12 @@ class Project:
 
     @property
     def thickness(self):
+        return self._validated_thickness(self.data.get("thickness", DEFAULT_SIGN_THICKNESS))
+
+    @staticmethod
+    def _validated_thickness(value):
         try:
-            value = float(self.data.get("thickness", DEFAULT_SIGN_THICKNESS))
+            value = float(value)
         except (TypeError, ValueError):
             return DEFAULT_SIGN_THICKNESS
         if not math.isfinite(value):
@@ -213,6 +218,22 @@ class Project:
     @property
     def show_bolts(self):
         return bool(self.data.get("show_bolts", True))
+
+    def settings_for(self, path):
+        settings = self.data["sign_settings"].setdefault(os.path.abspath(path), {
+            "thickness_mm": self.thickness,
+            "show_bolts": self.show_bolts,
+        })
+        return (self._validated_thickness(settings.get("thickness_mm", self.thickness)),
+                bool(settings.get("show_bolts", self.show_bolts)))
+
+    def set_thickness(self, path, thickness):
+        self.settings_for(path)
+        self.data["sign_settings"][os.path.abspath(path)]["thickness_mm"] = thickness
+
+    def set_show_bolts(self, path, show_bolts):
+        self.settings_for(path)
+        self.data["sign_settings"][os.path.abspath(path)]["show_bolts"] = show_bolts
 
     def dimensions_for(self, path, outline, image_size=None):
         key = os.path.abspath(path)
@@ -833,13 +854,20 @@ class ImageGroup(tk.Frame):
     """Titled section showing a slice of one collection's images in a grid."""
 
     def __init__(self, parent, title, paths, offset, total, loader, blank, width, collapsed, on_toggle,
-                 empty_text, selected, on_select, edited_paths):
+                 empty_text, selected, on_select, edited_paths, stage_icons, on_stage_toggle,
+                 stage_hover_icons):
         super().__init__(parent)
         self._loader = loader
         self._blank = blank
         self._width = width
         self._on_select = on_select
         self._edited_paths = set(edited_paths)
+        self._stage_icons = stage_icons
+        self._stage_hover_icons = stage_hover_icons
+        self._on_stage_toggle = on_stage_toggle
+        self._stage_buttons = {}
+        self._hovered_paths = set()
+        self._hovered_buttons = set()
         self._names = {}
         self._thumbs = {}
         self._cells = []
@@ -869,18 +897,63 @@ class ImageGroup(tk.Frame):
     def set_edited_paths(self, edited_paths):
         self._edited_paths = set(edited_paths)
         for path, thumb in self._thumbs.items():
-            thumb.configure(highlightthickness=2 if path in self._edited_paths else 0)
+            thumb.configure(highlightbackground=FG if path in self._edited_paths else BG)
+            self._update_stage_button(path)
+
+    def _update_stage_button(self, path):
+        overlay, button = self._stage_buttons[path]
+        staged = path in self._edited_paths
+        hovered = path in self._hovered_buttons
+        icons = self._stage_hover_icons if hovered else self._stage_icons
+        button.configure(image=icons[int(staged)], bg=FG if hovered else BG,
+                         fg=BG if hovered else FG)
+        if staged or path in self._hovered_paths:
+            overlay.place(relx=1.0, x=-2, y=2, anchor="ne", width=20, height=20)
+            overlay.lift()
+        else:
+            overlay.place_forget()
+
+    def _image_hover(self, path, event):
+        thumb = self._thumbs[path]
+        x = event.x_root - thumb.winfo_rootx()
+        y = event.y_root - thumb.winfo_rooty()
+        if 0 <= x < thumb.winfo_width() and 0 <= y < thumb.winfo_height():
+            self._hovered_paths.add(path)
+        else:
+            self._hovered_paths.discard(path)
+        overlay, _ = self._stage_buttons[path]
+        button_x = event.x_root - overlay.winfo_rootx()
+        button_y = event.y_root - overlay.winfo_rooty()
+        if (overlay.winfo_ismapped() and 0 <= button_x < overlay.winfo_width()
+                and 0 <= button_y < overlay.winfo_height()):
+            self._hovered_buttons.add(path)
+        else:
+            self._hovered_buttons.discard(path)
+        self._update_stage_button(path)
 
     def _make_cell(self, path):
-        cell = tk.Frame(self.body, cursor="hand2")
+        cell = tk.Frame(self.body, cursor="arrow")
         thumb = tk.Label(cell, image=self._blank, width=PREVIEW_SIZE, height=PREVIEW_SIZE, compound="center",
-                 bd=0, highlightthickness=2 if path in self._edited_paths else 0,
-                 highlightbackground=FG)
+                 bd=0, highlightthickness=2,
+                 highlightbackground=FG if path in self._edited_paths else BG)
         thumb.pack()
         name = tk.Label(cell, text=shorten(os.path.basename(path), 9))
         name.pack(pady=(2, 0), fill="x")
         self._names[path] = name
         self._thumbs[path] = thumb
+        overlay = tk.Frame(thumb, bg=FG, width=20, height=20, padx=1, pady=1, cursor="hand2")
+        overlay.pack_propagate(False)
+        button = tk.Button(overlay, image=self._stage_icons[int(path in self._edited_paths)],
+                           command=lambda: self._on_stage_toggle(path), bg=BG, fg=FG,
+                   activebackground=FG, activeforeground=BG, relief="flat", bd=0,
+                           highlightthickness=0, padx=0, pady=0, cursor="hand2")
+        button.pack(fill="both", expand=True)
+        self._stage_buttons[path] = (overlay, button)
+        for widget in (thumb, overlay, button):
+            widget.bind("<Enter>", lambda e: self._image_hover(path, e))
+            widget.bind("<Leave>", lambda e: self._image_hover(path, e))
+        thumb.bind("<Map>", lambda e: self._update_stage_button(path))
+        self._update_stage_button(path)
         for widget in (cell, thumb, name):
             widget.bind("<Button-1>", lambda e: self._on_select(path))
 
@@ -910,12 +983,14 @@ class ImageGroup(tk.Frame):
 
 
 class ImagePanel(tk.Frame):
-    def __init__(self, parent, project, loader, on_select, before_project_write=None):
+    def __init__(self, parent, project, loader, on_select, before_project_write=None,
+                 on_stage_change=None):
         super().__init__(parent)
         self.project = project
         self.loader = loader
         self._on_select = on_select
         self._before_project_write = before_project_write
+        self._on_stage_change = on_stage_change
         self._selected = None
         self._collapsed = set()
         self._groups = []
@@ -924,6 +999,16 @@ class ImagePanel(tk.Frame):
         self._page = 0
         self._width = 0
         self._blank = tk.PhotoImage(master=self, width=PREVIEW_SIZE, height=PREVIEW_SIZE)
+        self._stage_icons = []
+        self._stage_hover_icons = []
+        for icon_name in ("add-icon.png", "remove-icon.png"):
+            icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons", icon_name)
+            with Image.open(icon_path) as source:
+                icon = source.convert("RGBA")
+            inverted = ImageOps.invert(icon.convert("RGB")).convert("RGBA")
+            inverted.putalpha(icon.getchannel("A"))
+            self._stage_icons.append(ImageTk.PhotoImage(icon, master=self))
+            self._stage_hover_icons.append(ImageTk.PhotoImage(inverted, master=self))
 
         actions = (("ADD IMAGES", self.add_images), ("ADD FOLDER", self.add_folder),
                    ("FETCH FROM WEB", self.fetch_from_web))
@@ -950,17 +1035,11 @@ class ImagePanel(tk.Frame):
         self.page_label.pack(side="left", expand=True)
 
         make_separator(self.footer).pack(fill="x")
-        tk.Label(self.footer, text="EDITED SIGNS", anchor="w").pack(fill="x", padx=8, pady=(6, 2))
-        edited_row = tk.Frame(self.footer)
-        edited_row.pack(fill="x", padx=8)
-        self.edited_list = tk.Listbox(edited_row, height=3, relief="flat", bd=0,
-                          highlightthickness=1, highlightbackground=FG,
-                          activestyle="none", exportselection=False)
-        edited_scrollbar = ttk.Scrollbar(edited_row, orient="vertical", command=self.edited_list.yview)
-        self.edited_list.configure(yscrollcommand=edited_scrollbar.set)
-        self.edited_list.pack(side="left", fill="x", expand=True)
-        edited_scrollbar.pack(side="right", fill="y")
-        self.edited_list.bind("<Double-Button-1>", lambda e: self._open_edited_selected())
+        tk.Label(self.footer, text="STAGING AREA", anchor="w").pack(fill="x", padx=8, pady=(6, 2))
+        self._staged_rows = {}
+        self.staging_scroll = ScrollFrame(self.footer, on_width=self._on_staging_width)
+        self.staging_scroll.canvas.configure(height=3 * (PREVIEW_SIZE + 8))
+        self.staging_scroll.pack(fill="x", padx=8)
         make_button(self.footer, "EXPORT GLB", self.export_edited).pack(anchor="e", padx=8, pady=6)
         self._edited_paths = []
 
@@ -977,15 +1056,65 @@ class ImagePanel(tk.Frame):
         for group in self._groups:
             group.set_edited_paths(edited)
         self._edited_paths = sorted(edited, key=str.lower)
-        self.edited_list.delete(0, "end")
+        for child in self.staging_scroll.inner.winfo_children():
+            child.destroy()
+        self._staged_rows = {}
         for path in self._edited_paths:
-            self.edited_list.insert("end", os.path.basename(path))
+            self._make_staged_row(path)
+        self._on_staging_width(self.staging_scroll.canvas.winfo_width())
 
-    def _open_edited_selected(self):
-        selection = self.edited_list.curselection()
-        if not selection:
-            return
-        path = self._edited_paths[selection[0]]
+    def _make_staged_row(self, path):
+        row = tk.Frame(self.staging_scroll.inner, bg=BG, cursor="arrow")
+        row.pack(fill="x", pady=4)
+        row.columnconfigure(1, weight=1)
+        thumb = tk.Label(row, image=self._blank, width=PREVIEW_SIZE, height=PREVIEW_SIZE,
+                         bg=BG, bd=0)
+        thumb.grid(row=0, column=0, sticky="w")
+        name = tk.Label(row, text=os.path.basename(path), bg=BG, fg=FG,
+                        width=1, anchor="w", justify="left")
+        name.grid(row=0, column=1, sticky="ew", padx=8)
+        outline = tk.Frame(row, bg=FG, width=20, height=20, padx=1, pady=1, cursor="hand2")
+        outline.pack_propagate(False)
+        outline.grid(row=0, column=2, sticky="e")
+        button = tk.Button(outline, image=self._stage_icons[1], command=lambda: self.toggle_staged(path),
+                           bg=BG, fg=FG, activebackground=FG, activeforeground=BG,
+                           relief="flat", bd=0, highlightthickness=0, padx=0, pady=0, cursor="hand2")
+        button.pack(fill="both", expand=True)
+        for widget in (outline, button):
+            widget.bind("<Enter>", lambda e: self._style_staging_remove(button, True))
+            widget.bind("<Leave>", lambda e: self._style_staging_remove(button, False))
+        for widget in (row, thumb, name):
+            widget.bind("<Button-1>", lambda e: self._open_staged(path))
+        self._staged_rows[path] = (row, thumb, name, outline, button)
+
+        def set_thumb(photo):
+            if not thumb.winfo_exists():
+                return
+            thumb._photo = photo
+            thumb.configure(image=photo if photo is not None else self._blank,
+                            text="ERR" if photo is None else "", compound="center")
+
+        self.loader.request(path, set_thumb)
+
+    def _on_staging_width(self, width):
+        for _, _, name, _, _ in self._staged_rows.values():
+            name.configure(wraplength=max(40, width - PREVIEW_SIZE - 52))
+
+    def _style_staging_remove(self, button, hovered):
+        icons = self._stage_hover_icons if hovered else self._stage_icons
+        button.configure(image=icons[1], bg=FG if hovered else BG, fg=BG if hovered else FG)
+
+    def toggle_staged(self, path):
+        path = os.path.abspath(path)
+        if path in self.project.edited_images:
+            self.project.edited_images.remove(path)
+        else:
+            self.project.edited_images.append(path)
+        self.refresh_edited_state()
+        if self._on_stage_change:
+            self._on_stage_change()
+
+    def _open_staged(self, path):
         for page, chunks in enumerate(self._pages):
             if any(path in section[2][start:end] for section, start, end in chunks):
                 self._go_to(page)
@@ -995,9 +1124,9 @@ class ImagePanel(tk.Frame):
     def export_edited(self):
         paths = [path for path in self.project.edited_images if os.path.isfile(path)]
         if not paths:
-            show_message(self, "No edited signs", "Edit a sign before exporting GLB models.")
+            show_message(self, "Staging area empty", "No signs staged for export.")
             return
-        destination = filedialog.askdirectory(parent=self, title="Export edited GLB signs to",
+        destination = filedialog.askdirectory(parent=self, title="Export staged GLB signs to",
                                               mustexist=True)
         if not destination:
             return
@@ -1033,9 +1162,9 @@ class ImagePanel(tk.Frame):
                 if not outline or len(outline) < 3:
                     outline = sign_model.extract_outline(image)
                 width_mm, height_mm, _ = self.project.dimensions_for(path, outline, image.size)
+                thickness, show_bolts = self.project.settings_for(path)
                 sign_model.export_sign_glb(
-                    target, image, outline, self.project.thickness, width_mm, height_mm,
-                    self.project.show_bolts)
+                    target, image, outline, thickness, width_mm, height_mm, show_bolts)
                 exported += 1
             except (OSError, ValueError, RuntimeError) as exc:
                 show_message(self, "Export failed", f"Could not export {os.path.basename(path)}:\n{exc}")
@@ -1098,11 +1227,13 @@ class ImagePanel(tk.Frame):
             group = ImageGroup(self.scroll.inner, title, paths[start:end], start, len(paths), self.loader,
                                self._blank, self._width, key in self._collapsed,
                                lambda k=key: self._toggle(k), empty_text, self._selected, self.select,
-                               self.project.edited_images)
+                               self.project.edited_images, self._stage_icons, self.toggle_staged,
+                               self._stage_hover_icons)
             group.pack(fill="x")
             self._groups.append(group)
         self.scroll.canvas.yview_moveto(0)
         self.page_label.configure(text=f"PAGE {self._page + 1} / {len(self._pages)}")
+        self.refresh_edited_state()
 
     def refresh(self):
         for child in self.scroll.inner.winfo_children():
@@ -1130,7 +1261,6 @@ class ImagePanel(tk.Frame):
         self._paginate()
         self._page = min(self._page, len(self._pages) - 1)
         self._render_page()
-        self.refresh_edited_state()
 
     def _save_and_refresh(self, change):
         if self._before_project_write and not self._before_project_write():
@@ -1176,21 +1306,38 @@ class Open3DPreview(tk.Frame):
         self._aspect_ratio = 1.0
         controls = tk.Frame(self, bg=BG)
         controls.pack(fill="x", padx=8, pady=6)
-        tk.Label(controls, text="WIDTH (MM)", bg=BG, fg=FG).pack(side="left", padx=(0, 6))
+        tk.Label(controls, text="WIDTH (MM)", bg=BG, fg=FG).grid(row=0, column=0, sticky="w", pady=(0, 4))
         self._width_entry = make_entry(controls, width=8, justify="right")
-        self._width_entry.pack(side="left", ipady=3)
+        self._width_entry.grid(row=1, column=0, sticky="ew", ipady=3)
         self._width_entry.bind("<Return>", lambda e: self._commit_dimension("width"))
         self._width_entry.bind("<FocusOut>", lambda e: self._commit_dimension("width"))
-        self._link_button = make_button(controls, "LINKED", self._toggle_link)
-        self._link_button.pack(side="left", padx=6)
-        tk.Label(controls, text="HEIGHT (MM)", bg=BG, fg=FG).pack(side="left", padx=(0, 6))
+        self._link_icons = []
+        for icon_name in ("unlink-icon.png", "link-icon.png"):
+            icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons", icon_name)
+            with Image.open(icon_path) as source:
+                icon = source.convert("RGBA")
+            icon = Image.alpha_composite(Image.new("RGBA", icon.size, BG), icon)
+            self._link_icons.append(ImageTk.PhotoImage(icon, master=self))
+        self._link_tooltip = None
+        self._link_button = tk.Button(
+            controls, image=self._link_icons[1], command=self._toggle_link,
+            width=28, height=28, padx=0, pady=0, bg=BG, fg=FG,
+            activebackground=BG, activeforeground=FG, relief="flat", bd=0,
+            highlightthickness=1, highlightbackground=FG, highlightcolor=FG,
+            cursor="hand2")
+        self._link_button.bind("<Enter>", self._show_link_tooltip)
+        self._link_button.bind("<Leave>", self._hide_link_tooltip)
+        self._link_button.bind("<ButtonPress-1>", self._hide_link_tooltip)
+        self._link_button.grid(row=1, column=1, padx=6)
+        tk.Label(controls, text="HEIGHT (MM)", bg=BG, fg=FG).grid(row=0, column=2, sticky="w", pady=(0, 4))
         self._height_entry = make_entry(controls, width=8, justify="right")
-        self._height_entry.pack(side="left", ipady=3)
+        self._height_entry.grid(row=1, column=2, sticky="ew", ipady=3)
         self._height_entry.bind("<Return>", lambda e: self._commit_dimension("height"))
         self._height_entry.bind("<FocusOut>", lambda e: self._commit_dimension("height"))
-        tk.Label(controls, text="THICKNESS (MM)", bg=BG, fg=FG).pack(side="left", padx=(0, 8))
+        tk.Label(controls, text="THICKNESS (MM)", bg=BG, fg=FG).grid(
+            row=0, column=3, sticky="w", padx=(8, 0), pady=(0, 4))
         self._thickness_entry = make_entry(controls, width=8, justify="right")
-        self._thickness_entry.pack(side="left", ipady=3)
+        self._thickness_entry.grid(row=1, column=3, sticky="ew", padx=(8, 0), ipady=3)
         self._set_thickness_text()
         self._set_dimension_text()
         self._thickness_entry.bind("<Return>", self._commit_thickness)
@@ -1199,7 +1346,7 @@ class Open3DPreview(tk.Frame):
         tk.Checkbutton(controls, text="POLE BOLTS", variable=self._bolts_var,
                    command=self._toggle_bolts, bg=BG, fg=FG, activebackground=BG,
                    activeforeground=FG, selectcolor=BG, relief="flat", bd=0,
-                   highlightthickness=0).pack(side="left", padx=(10, 0))
+                   highlightthickness=0).grid(row=1, column=4, padx=(10, 0))
         self._canvas = tk.Canvas(self, bg=BG, bd=0, highlightthickness=0)
         self._canvas.pack(fill="both", expand=True)
         self._canvas.bind("<Configure>", lambda e: self._show_frame())
@@ -1218,8 +1365,8 @@ class Open3DPreview(tk.Frame):
         self._drag_origin = None
         self._orbit_yaw = math.atan2(0.6, 2.8)
         self._orbit_pitch = math.atan2(0.8, math.hypot(0.6, 2.8))
-        self._camera_distance = 1500.0
-        self._max_camera_distance = 50000.0
+        self._camera_distance = 1500.0 / sign_model.MM_PER_3D_UNIT
+        self._max_camera_distance = 50000.0 / sign_model.MM_PER_3D_UNIT
         self._canvas.create_text(20, 20, anchor="nw", fill=FG, font=FONT, text="SELECT AN IMAGE TO PREVIEW")
         self.after(100, self._initialize)
         self._canvas.bind("<ButtonPress-1>", self._start_orbit)
@@ -1261,7 +1408,24 @@ class Open3DPreview(tk.Frame):
         self._width_entry.insert(0, f"{self._width_mm:.1f}")
         self._height_entry.delete(0, "end")
         self._height_entry.insert(0, f"{self._height_mm:.1f}")
-        self._link_button.label.configure(text="LINKED" if self._linked else "UNLINKED")
+        self._link_button.configure(image=self._link_icons[int(self._linked)])
+        self._hide_link_tooltip()
+
+    def _show_link_tooltip(self, event=None):
+        self._hide_link_tooltip()
+        self._link_tooltip = tk.Toplevel(self._link_button)
+        self._link_tooltip.overrideredirect(True)
+        self._link_tooltip.configure(bg=FG, padx=1, pady=1)
+        text = "Dimensions linked" if self._linked else "Dimensions unlinked"
+        tk.Label(self._link_tooltip, text=text, bg=BG, fg=FG, padx=6, pady=4).pack()
+        x = self._link_button.winfo_rootx()
+        y = self._link_button.winfo_rooty() + self._link_button.winfo_height() + 4
+        self._link_tooltip.geometry(f"+{x}+{y}")
+
+    def _hide_link_tooltip(self, event=None):
+        if self._link_tooltip is not None:
+            self._link_tooltip.destroy()
+            self._link_tooltip = None
 
     def _commit_dimension(self, axis):
         entry = self._width_entry if axis == "width" else self._height_entry
@@ -1323,7 +1487,8 @@ class Open3DPreview(tk.Frame):
         if self._image is not None:
             self.request(self._image, self._outline)
 
-    def request(self, image, outline, width_mm=None, height_mm=None, linked=None):
+    def request(self, image, outline, width_mm=None, height_mm=None, linked=None,
+                thickness=None, show_bolts=None):
         image_changed = image is not self._image
         if image is not self._image:
             self._reset_camera = True
@@ -1337,6 +1502,12 @@ class Open3DPreview(tk.Frame):
             self._linked = bool(linked)
             self._aspect_ratio = height_mm / width_mm
             self._set_dimension_text()
+        if thickness is not None:
+            self._thickness = thickness
+            self._set_thickness_text()
+        if show_bolts is not None:
+            self._show_bolts = bool(show_bolts)
+            self._bolts_var.set(self._show_bolts)
         if self._after_id is None:
             self._after_id = self.after(350, self._render)
 
@@ -1398,7 +1569,8 @@ class Open3DPreview(tk.Frame):
                 self._orbit_pitch = math.atan2(0.8, math.hypot(0.6, 2.8))
                 aspect = max(self._canvas.winfo_width(), 1) / max(self._canvas.winfo_height(), 1)
                 fit_extent = max(bounds.get_extent()[2], bounds.get_extent()[0] / aspect)
-                self._camera_distance = max(fit_extent / (2 * math.tan(math.radians(22.5)) * 0.82), 0.2)
+                self._camera_distance = max(fit_extent / (2 * math.tan(math.radians(22.5)) * 0.82),
+                                            0.2 / sign_model.MM_PER_3D_UNIT)
                 self._max_camera_distance = max(fit_extent * 100.0, self._camera_distance * 2)
                 self._reset_camera = False
             self._widget.setup_camera(45.0, bounds, center.astype(np.float32))
@@ -1446,7 +1618,8 @@ class Open3DPreview(tk.Frame):
         if self._scene is None:
             return
         steps = (1 if event.num == 4 else -1) if event.num in (4, 5) else event.delta / 120
-        self._camera_distance = min(max(self._camera_distance * (1.12 ** -steps), 0.2),
+        self._camera_distance = min(max(self._camera_distance * (1.12 ** -steps),
+                           0.2 / sign_model.MM_PER_3D_UNIT),
                         self._max_camera_distance)
         self._apply_orbit()
         self._schedule_camera_capture()
@@ -1466,8 +1639,9 @@ class Open3DPreview(tk.Frame):
         height = max(360, min(2048, self._canvas.winfo_height() * 2))
         camera = self._widget.scene.camera
         extent = self._scene.bounding_box.get_extent()
-        near = max(0.01, self._camera_distance * 0.001)
-        far = max(near + 1.0, self._camera_distance + float(np.max(extent)) * 10.0)
+        near = max(0.01 / sign_model.MM_PER_3D_UNIT, self._camera_distance * 0.001)
+        far = max(near + 1.0 / sign_model.MM_PER_3D_UNIT,
+              self._camera_distance + float(np.max(extent)) * 10.0)
         camera.set_projection(45.0, width / height, near, far,
                       o3d.visualization.rendering.Camera.FovType.Vertical)
         pixels = np.asarray(self._app.render_to_image(self._scene, width, height))
@@ -1508,7 +1682,7 @@ class Open3DPreview(tk.Frame):
 
 
 class SignEditor(tk.Frame):
-    SIGN_DATA_KEYS = ("shapes", "dimensions", "thickness", "thickness_unit", "show_bolts",
+    SIGN_DATA_KEYS = ("shapes", "dimensions", "sign_settings",
                       "edited_images")
 
     def __init__(self, parent, app, project):
@@ -1543,7 +1717,7 @@ class SignEditor(tk.Frame):
         modelling.add(self.model_preview, minsize=80, stretch="always")
 
         self.image_panel = ImagePanel(paned, project, self.loader, self._load_image,
-                          self._resolve_unsaved)
+                          self._resolve_unsaved, self._mark_unsaved)
         paned.add(self.image_panel, minsize=260, width=480, stretch="always")
         paned.add(modelling, minsize=260, stretch="always")
 
@@ -1561,38 +1735,31 @@ class SignEditor(tk.Frame):
     def _shape_changed(self, path, image, outline):
         self.project.set_shape(path, outline)
         width_mm, height_mm, linked = self.project.dimensions_for(path, outline, image.size)
-        self.model_preview.request(image, outline, width_mm, height_mm, linked)
+        thickness, show_bolts = self.project.settings_for(path)
+        self.model_preview.request(image, outline, width_mm, height_mm, linked,
+                                   thickness, show_bolts)
         if self._loading_image:
             self._loading_image = False
         else:
-            self._mark_sign_edited(path)
             self._mark_unsaved()
 
     def _thickness_changed(self, thickness):
-        self.project.data["thickness"] = thickness
-        self.project.data["thickness_unit"] = "mm"
-        self._mark_sign_edited()
+        if self._active_path is None:
+            return
+        self.project.set_thickness(self._active_path, thickness)
         self._mark_unsaved()
 
     def _dimensions_changed(self, width_mm, height_mm, linked):
         if self._active_path is None:
             return
         self.project.set_dimensions(self._active_path, width_mm, height_mm, linked)
-        self._mark_sign_edited()
         self._mark_unsaved()
 
     def _bolts_changed(self, show_bolts):
-        self.project.data["show_bolts"] = show_bolts
-        self._mark_sign_edited()
-        self._mark_unsaved()
-
-    def _mark_sign_edited(self, path=None):
-        path = os.path.abspath(path or self._active_path) if path or self._active_path else None
-        if path is None:
+        if self._active_path is None:
             return
-        if path not in self.project.edited_images:
-            self.project.edited_images.append(path)
-            self.image_panel.refresh_edited_state()
+        self.project.set_show_bolts(self._active_path, show_bolts)
+        self._mark_unsaved()
 
     def _capture_sign_state(self):
         return {key: copy.deepcopy(self.project.data.get(key)) for key in self.SIGN_DATA_KEYS}
@@ -1895,6 +2062,7 @@ class WebFetchDialog(Modal):
 
 class App(tk.Tk):
     def __init__(self):
+        print("Setting up window...")
         super().__init__()
         self.title("Sign Modeller")
         self.geometry("1200x800")
@@ -1906,7 +2074,9 @@ class App(tk.Tk):
             self.bind_all(sequence, on_mousewheel)
         os.makedirs(PROJECTS_DIR, exist_ok=True)
         # App-wide so reopening a project reuses already decoded thumbnails.
+        print("Loading thumbnails...")
         self.thumbnails = ThumbnailLoader(self, PREVIEW_SIZE)
+        print("Loaded thumbnails")
         self._page = None
         self.show_projects()
 
