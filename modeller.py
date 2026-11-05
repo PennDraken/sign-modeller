@@ -15,7 +15,7 @@ from tkinter import font as tkfont
 from urllib.parse import urlparse
 
 import numpy as np
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageOps, ImageTk
 
 import fetch_images_on_site as fetcher
 import sign_model
@@ -28,6 +28,8 @@ THUMB_SIZE = 128
 CELL_PAD = 6
 CELL_WIDTH = THUMB_SIZE + 2 * CELL_PAD + 4
 PREVIEW_SIZE = 64
+STAGING_PREVIEW_SIZE = 32
+SCROLL_FADE_HEIGHT = 10
 PREVIEW_CELL_WIDTH = PREVIEW_SIZE + 2 * CELL_PAD + 4
 IMAGES_PER_PAGE = 100
 MAX_ZOOM = 32.0
@@ -131,8 +133,8 @@ def make_entry(parent, **kw):
                     highlightthickness=1, highlightbackground=FG, highlightcolor=FG, **kw)
 
 
-def make_separator(parent):
-    return tk.Frame(parent, bg=FG, height=1)
+def make_separator(parent, visible=True):
+    return tk.Frame(parent, bg=FG if visible else BG, height=1)
 
 
 def on_mousewheel(event):
@@ -349,12 +351,18 @@ class Project:
 class ScrollFrame(tk.Frame):
     """Vertically scrollable frame. Put content in `.inner`."""
 
-    def __init__(self, parent, on_width=None):
+    def __init__(self, parent, on_width=None, fade_images=False):
         super().__init__(parent)
         self._on_width = on_width
+        self._fade_images = fade_images
+        self._thumbnails = {}
+        self._fade_after_id = None
         self.canvas = tk.Canvas(self, bg=BG, bd=0, highlightthickness=0)
         scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=scrollbar.set)
+        def on_scroll(first, last):
+            scrollbar.set(first, last)
+            self._schedule_fade()
+        self.canvas.configure(yscrollcommand=on_scroll)
         self.inner = tk.Frame(self.canvas)
         self._window = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
         scrollbar.pack(side="right", fill="y")
@@ -362,10 +370,55 @@ class ScrollFrame(tk.Frame):
         self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", self._on_canvas_configure)
 
+    def destroy(self):
+        if self._fade_after_id is not None:
+            self.after_cancel(self._fade_after_id)
+        self._thumbnails.clear()
+        super().destroy()
+
+    def set_thumbnail(self, label, photo):
+        label.configure(image=photo)
+        label._photo = photo
+        if self._fade_images:
+            if label not in self._thumbnails:
+                label.bind("<Map>", lambda event: self._schedule_fade(), add="+")
+                label.bind("<Configure>", lambda event: self._schedule_fade(), add="+")
+            self._thumbnails[label] = (photo, ImageTk.getimage(photo).convert("RGB"), None)
+            self._schedule_fade()
+
+    def _schedule_fade(self):
+        if self._fade_images and self._fade_after_id is None:
+            self._fade_after_id = self.after_idle(self._update_fades)
+
+    def _update_fades(self):
+        self._fade_after_id = None
+        height = self.canvas.winfo_height()
+        for label, (photo, image, previous) in list(self._thumbnails.items()):
+            if not label.winfo_exists():
+                del self._thumbnails[label]
+                continue
+            top = (label.winfo_rooty() - self.canvas.winfo_rooty()
+                   + (label.winfo_height() - image.height) // 2)
+            positions = top + np.arange(image.height)
+            opacity = np.clip(np.minimum(positions, height - 1 - positions)
+                              / (SCROLL_FADE_HEIGHT - 1), 0, 1)
+            signature = tuple(opacity)
+            if signature == previous:
+                continue
+            if np.all(opacity == 1):
+                label._photo = photo
+            else:
+                pixels = np.asarray(image) * opacity[:, None, None]
+                label._photo = ImageTk.PhotoImage(
+                    Image.fromarray(np.rint(pixels).astype(np.uint8)), master=label)
+            label.configure(image=label._photo)
+            self._thumbnails[label] = (photo, image, signature)
+
     def _on_canvas_configure(self, event):
         self.canvas.itemconfigure(self._window, width=event.width)
         if self._on_width:
             self._on_width(event.width)
+        self._schedule_fade()
 
     def scroll(self, event):
         if self.canvas.yview() == (0.0, 1.0):
@@ -876,7 +929,7 @@ class ImageGroup(tk.Frame):
 
     def __init__(self, parent, title, paths, offset, total, loader, blank, width, collapsed, on_toggle,
                  empty_text, selected, on_select, edited_paths, stage_icons, on_stage_toggle,
-                 stage_hover_icons):
+                 stage_hover_icons, on_thumbnail=None):
         super().__init__(parent)
         self._loader = loader
         self._blank = blank
@@ -886,6 +939,7 @@ class ImageGroup(tk.Frame):
         self._stage_icons = stage_icons
         self._stage_hover_icons = stage_hover_icons
         self._on_stage_toggle = on_stage_toggle
+        self._on_thumbnail = on_thumbnail
         self._stage_buttons = {}
         self._hovered_paths = set()
         self._hovered_buttons = set()
@@ -979,8 +1033,12 @@ class ImageGroup(tk.Frame):
             widget.bind("<Button-1>", lambda e: self._on_select(path))
 
         def set_thumb(photo):
+            if not thumb.winfo_exists():
+                return
             if photo is None:
                 thumb.configure(text="ERR")
+            elif self._on_thumbnail:
+                self._on_thumbnail(thumb, photo)
             else:
                 thumb.configure(image=photo)
 
@@ -1003,15 +1061,166 @@ class ImageGroup(tk.Frame):
             self._grid(i)
 
 
+class SignGridPreview(tk.Toplevel):
+    """Compare sign dimensions using one physical scale across square grid cells."""
+
+    def __init__(self, parent, signs, on_options_save=None):
+        super().__init__(parent)
+        self.title("Staged signs preview")
+        self.configure(bg=BG)
+        self.geometry("900x700")
+        self.minsize(280, 300)
+        self._signs = signs
+        self._project = parent.project
+        self._on_options_save = on_options_save
+        self._selected_index = None
+        self._photos = []
+        self._cell_mm = max(max(width, height) for _, _, width, height in signs)
+        self._grid_label = tk.Label(self, bg=BG, fg=FG)
+        self._grid_label.pack(fill="x", padx=8, pady=8)
+        self._options = tk.Frame(self, bg=BG)
+        self._options.pack(side="bottom", fill="x", padx=8, pady=8)
+        self._entries = {}
+        for column, (key, title) in enumerate(
+                (("width", "WIDTH (MM)"), ("height", "HEIGHT (MM)"), ("thickness", "THICKNESS (MM)"))):
+            tk.Label(self._options, text=title, bg=BG, fg=FG).grid(row=0, column=column, padx=4)
+            entry = make_entry(self._options, width=10)
+            entry.grid(row=1, column=column, padx=4, pady=4)
+            entry.bind("<Return>", lambda event, field=key: self._commit_options(field))
+            entry.bind("<FocusOut>", lambda event, field=key: self._commit_options(field))
+            self._entries[key] = entry
+        self._linked_var = tk.BooleanVar(self)
+        self._bolts_var = tk.BooleanVar(self)
+        for column, (title, variable, key) in enumerate(
+                (("LINK DIMENSIONS", self._linked_var, "linked"),
+                 ("POLE BOLTS", self._bolts_var, "bolts")), start=3):
+            tk.Checkbutton(self._options, text=title, variable=variable,
+                           command=lambda field=key: self._commit_options(field),
+                           bg=BG, fg=FG, selectcolor=BG, activebackground=BG,
+                           activeforeground=FG).grid(row=1, column=column, padx=4)
+        self._options.pack_forget()
+        self._details = tk.Label(self, text="Click a sign to edit its options. Changes save automatically.",
+                                 bg=BG, fg=FG, anchor="w")
+        self._details.pack(side="bottom", fill="x", padx=8, pady=8)
+        self._scroll = ScrollFrame(self, on_width=self._draw_grid)
+        self._scroll.pack(fill="both", expand=True)
+        self._canvas = tk.Canvas(self._scroll.inner, bg=BG, bd=0, highlightthickness=0)
+        self._canvas.pack(fill="x")
+        self.bind("<Escape>", lambda event: self.destroy())
+
+    def _draw_grid(self, width):
+        self._cell_mm = max(max(w, h) for _, _, w, h in self._signs)
+        self._grid_label.configure(text=f"GRID CELL: {self._cell_mm:g} x {self._cell_mm:g} MM")
+        cell = min(200, max(width, 1))
+        columns = max(1, width // cell)
+        rows = math.ceil(len(self._signs) / columns)
+        scale = cell / self._cell_mm
+        self._canvas.delete("all")
+        self._photos.clear()
+        self._canvas.configure(height=rows * cell)
+        for index, (path, image, width_mm, height_mm) in enumerate(self._signs):
+            x, y = (index % columns) * cell, (index // columns) * cell
+            size = max(1, round(width_mm * scale)), max(1, round(height_mm * scale))
+            photo = ImageTk.PhotoImage(image.resize(size, Image.Resampling.LANCZOS), master=self)
+            self._photos.append(photo)
+            item = self._canvas.create_image(x + cell / 2, y + cell / 2, image=photo)
+            details = f"{os.path.basename(path)}  |  {width_mm:g} x {height_mm:g} MM"
+            self._canvas.tag_bind(item, "<Enter>",
+                                  lambda event, text=details: self._details.configure(text=text))
+            self._canvas.tag_bind(item, "<Button-1>",
+                                  lambda event, selected=index: self._select_sign(selected))
+        for column in range(columns + 1):
+            self._canvas.create_line(column * cell, 0, column * cell, rows * cell, fill=FG)
+        for row in range(rows + 1):
+            self._canvas.create_line(0, row * cell, columns * cell, row * cell, fill=FG)
+
+    def _select_sign(self, index):
+        focused = self.focus_get()
+        for field, entry in self._entries.items():
+            if focused == entry and self._selected_index is not None:
+                self._commit_options(field)
+                break
+        self._selected_index = index
+        self._options.pack(side="bottom", fill="x", padx=8, pady=8, before=self._scroll)
+        self._reset_options()
+
+    def _reset_options(self):
+        path, _, width, height = self._signs[self._selected_index]
+        thickness, bolts = self._project.settings_for(path)
+        linked = self._project.data["dimensions"][path]["linked"]
+        for key, value in (("width", width), ("height", height), ("thickness", thickness)):
+            self._entries[key].delete(0, "end")
+            self._entries[key].insert(0, f"{value:g}")
+        self._linked_var.set(linked)
+        self._bolts_var.set(bolts)
+        self._details.configure(text=f"{os.path.basename(path)}  |  Changes save automatically")
+
+    def _commit_options(self, field):
+        if self._selected_index is None:
+            return
+        path, image, old_width, old_height = self._signs[self._selected_index]
+        try:
+            width, height, thickness = (float(self._entries[key].get())
+                                        for key in ("width", "height", "thickness"))
+            if not all(math.isfinite(value) for value in (width, height, thickness)):
+                raise ValueError("Dimensions and thickness must be finite numbers.")
+            if self._linked_var.get() and field in ("width", "height"):
+                if field == "width":
+                    height = width * old_height / old_width
+                else:
+                    width = height * old_width / old_height
+            elif self._linked_var.get() and field == "linked":
+                height = width * image.height / image.width
+            if not (MIN_SIGN_DIMENSION <= width <= MAX_SIGN_DIMENSION
+                    and MIN_SIGN_DIMENSION <= height <= MAX_SIGN_DIMENSION
+                    and MIN_SIGN_THICKNESS <= thickness <= MAX_SIGN_THICKNESS):
+                raise ValueError("Dimensions or thickness are outside the allowed range.")
+        except ValueError as exc:
+            self._reset_options()
+            show_message(self, "Invalid sign options", str(exc))
+            return
+        linked, bolts = self._linked_var.get(), self._bolts_var.get()
+        previous_dimensions = copy.deepcopy(self._project.data["dimensions"][path])
+        previous_settings = copy.deepcopy(self._project.data["sign_settings"].get(path))
+        if ((width, height, linked) == (old_width, old_height, previous_dimensions["linked"])
+                and (thickness, bolts) == self._project.settings_for(path)):
+            return
+        self._project.set_dimensions(path, width, height, linked)
+        self._project.set_thickness(path, thickness)
+        self._project.set_show_bolts(path, bolts)
+        try:
+            if self._on_options_save:
+                saved = self._on_options_save(path)
+            else:
+                self._project.save()
+                saved = True
+        except OSError as exc:
+            show_message(self, "Save failed", f"Could not save project:\n{exc}")
+            saved = False
+        if not saved:
+            self._project.data["dimensions"][path] = previous_dimensions
+            if previous_settings is None:
+                self._project.data["sign_settings"].pop(path, None)
+            else:
+                self._project.data["sign_settings"][path] = previous_settings
+            self._reset_options()
+            return
+        self._signs[self._selected_index] = (path, image, width, height)
+        self._reset_options()
+        self._draw_grid(self._scroll.canvas.winfo_width())
+
+
 class ImagePanel(tk.Frame):
     def __init__(self, parent, project, loader, on_select, before_project_write=None,
-                 on_stage_change=None):
+                 on_stage_change=None, on_stage_add=None, on_options_save=None):
         super().__init__(parent)
         self.project = project
         self.loader = loader
         self._on_select = on_select
         self._before_project_write = before_project_write
         self._on_stage_change = on_stage_change
+        self._on_stage_add = on_stage_add
+        self._on_options_save = on_options_save
         self._selected = None
         self._collapsed = set()
         self._groups = []
@@ -1021,6 +1230,7 @@ class ImagePanel(tk.Frame):
         self._page = 0
         self._width = 0
         self._blank = tk.PhotoImage(master=self, width=PREVIEW_SIZE, height=PREVIEW_SIZE)
+        self._staging_blank = tk.PhotoImage(master=self, width=STAGING_PREVIEW_SIZE, height=STAGING_PREVIEW_SIZE)
         self._stage_icons = []
         self._stage_hover_icons = []
         for icon_name in ("add-icon.png", "remove-icon.png"):
@@ -1048,7 +1258,7 @@ class ImagePanel(tk.Frame):
         self.search_entry.pack(side="left", fill="x", expand=True, ipady=3)
         self.search_entry.bind("<Escape>", lambda e: self._search_var.set(""))
         make_button(row, "CLEAR", lambda: self._search_var.set("")).pack(side="left", padx=(6, 0))
-        make_separator(self.toolbar).pack(fill="x")
+        make_separator(self.toolbar, visible=False).pack(fill="x")
 
         self.empty = tk.Frame(self)
         tk.Label(self.empty, text="NO IMAGES IN PROJECT").pack(pady=(0, 16))
@@ -1056,7 +1266,7 @@ class ImagePanel(tk.Frame):
             make_button(self.empty, text, command, width=20).pack(pady=4)
 
         self.footer = tk.Frame(self)
-        make_separator(self.footer).pack(fill="x")
+        make_separator(self.footer, visible=False).pack(fill="x")
         row = tk.Frame(self.footer)
         row.pack(fill="x", padx=8, pady=8)
         make_button(row, "< PREV", lambda: self._go_to(self._page - 1)).pack(side="left")
@@ -1067,27 +1277,33 @@ class ImagePanel(tk.Frame):
         make_separator(self.footer).pack(fill="x")
         tk.Label(self.footer, text="STAGING AREA", anchor="w").pack(fill="x", padx=8, pady=(6, 2))
         self._staged_rows = {}
-        self.staging_scroll = ScrollFrame(self.footer, on_width=self._on_staging_width)
+        self.staging_scroll = ScrollFrame(self.footer, on_width=self._on_staging_width, fade_images=True)
         self.staging_scroll.canvas.configure(height=3 * (PREVIEW_SIZE + 8))
         self.staging_scroll.pack(fill="x", padx=8)
+        make_separator(self.footer, visible=False).pack(fill="x")
         export_row = tk.Frame(self.footer)
         export_row.pack(fill="x", padx=8, pady=6)
-        tk.Label(export_row, text="UP-AXIS").pack(side="left", padx=(0, 6))
+        axis_row = tk.Frame(export_row)
+        axis_row.pack(fill="x")
+        tk.Label(axis_row, text="UP-AXIS").pack(side="left", padx=(0, 6))
         self._up_axis_var = tk.StringVar(self, value=self.project.data["export_up_axis"])
         self._up_axis_buttons = []
         for axis in ("X", "Y", "Z", "-X", "-Y", "-Z"):
-            button = tk.Radiobutton(export_row, text=axis, value=axis, variable=self._up_axis_var,
+            button = tk.Radiobutton(axis_row, text=axis, value=axis, variable=self._up_axis_var,
                                     command=self._up_axis_changed, indicatoron=False, width=3,
                                     bg=BG, fg=FG, selectcolor=FG, activebackground=FG,
                                     activeforeground=BG, relief="flat", bd=1, highlightthickness=1,
                                     highlightbackground=FG, cursor="hand2")
             button.pack(side="left", padx=(0, 2))
             self._up_axis_buttons.append(button)
-        make_button(export_row, "EXPORT GLB", self.export_edited).pack(side="right")
+        export_actions = tk.Frame(export_row)
+        export_actions.pack(fill="x", pady=(6, 0))
+        make_button(export_actions, "EXPORT GLB", self.export_edited).pack(side="right")
+        make_button(export_actions, "PREVIEW", self.preview_edited).pack(side="right", padx=(0, 6))
         self._style_up_axis()
         self._edited_paths = []
 
-        self.scroll = ScrollFrame(self, on_width=self._on_width)
+        self.scroll = ScrollFrame(self, on_width=self._on_width, fade_images=True)
         self._search_var.trace_add("write", self._apply_search)
         self.refresh()
 
@@ -1132,7 +1348,7 @@ class ImagePanel(tk.Frame):
 
     def _make_staged_row(self, path):
         row = tk.Frame(self.staging_scroll.inner, bg=BG, cursor="arrow")
-        row.pack(fill="x", pady=4)
+        row.pack(fill="x", pady=2)
         row.columnconfigure(2, weight=1)
         export_var = tk.BooleanVar(row, value=path not in self.project.export_excluded)
         check = tk.Checkbutton(row, variable=export_var,
@@ -1142,7 +1358,7 @@ class ImagePanel(tk.Frame):
                                cursor="hand2")
         check._var = export_var
         check.grid(row=0, column=0, sticky="w", padx=(0, 4))
-        thumb = tk.Label(row, image=self._blank, width=PREVIEW_SIZE, height=PREVIEW_SIZE,
+        thumb = tk.Label(row, image=self._staging_blank, width=STAGING_PREVIEW_SIZE, height=STAGING_PREVIEW_SIZE,
                          bg=BG, bd=0)
         thumb.grid(row=0, column=1, sticky="w")
         name = tk.Label(row, text=os.path.basename(path), bg=BG, fg=FG,
@@ -1165,15 +1381,21 @@ class ImagePanel(tk.Frame):
         def set_thumb(photo):
             if not thumb.winfo_exists():
                 return
+            if photo is not None:
+                image = ImageTk.getimage(photo)
+                image.thumbnail((STAGING_PREVIEW_SIZE, STAGING_PREVIEW_SIZE), Image.Resampling.LANCZOS)
+                photo = ImageTk.PhotoImage(image, master=thumb)
             thumb._photo = photo
-            thumb.configure(image=photo if photo is not None else self._blank,
+            thumb.configure(image=photo if photo is not None else self._staging_blank,
                             text="ERR" if photo is None else "", compound="center")
+            if photo is not None:
+                self.staging_scroll.set_thumbnail(thumb, photo)
 
         self.loader.request(path, set_thumb)
 
     def _on_staging_width(self, width):
         for _, _, name, _, _ in self._staged_rows.values():
-            name.configure(wraplength=max(40, width - PREVIEW_SIZE - 80))
+            name.configure(wraplength=max(40, width - STAGING_PREVIEW_SIZE - 80))
 
     def _style_staging_remove(self, button, hovered):
         icons = self._stage_hover_icons if hovered else self._stage_icons
@@ -1181,14 +1403,18 @@ class ImagePanel(tk.Frame):
 
     def toggle_staged(self, path):
         path = os.path.abspath(path)
-        if path in self.project.edited_images:
+        adding = path not in self.project.edited_images
+        if not adding:
             self.project.edited_images.remove(path)
             if path in self.project.export_excluded:
                 self.project.export_excluded.remove(path)
         else:
             self.project.edited_images.append(path)
+            if self._on_stage_add and not self._on_stage_add():
+                self.project.edited_images.remove(path)
+                return
         self.refresh_edited_state()
-        if self._on_stage_change:
+        if self._on_stage_change and not (adding and self._on_stage_add):
             self._on_stage_change()
 
     def _open_staged(self, path):
@@ -1200,10 +1426,48 @@ class ImagePanel(tk.Frame):
                 self.select(path)
                 return
 
-    def export_edited(self):
+    def _export_paths(self):
         excluded = set(self.project.export_excluded)
-        paths = [path for path in self.project.edited_images
-                 if path not in excluded and os.path.isfile(path)]
+        return [path for path in self.project.edited_images
+                if path not in excluded and os.path.isfile(path)]
+
+    def preview_edited(self):
+        paths = self._export_paths()
+        if not paths:
+            show_message(self, "Nothing to preview", "No staged signs are selected for export.")
+            return
+        signs = []
+        for path in paths:
+            try:
+                with Image.open(path) as source:
+                    image = source.convert("RGBA")
+                outline = self.project.shape_for(path)
+                if not outline or len(outline) < 3:
+                    outline = sign_model.extract_outline(image)
+                if len(outline) < 3:
+                    raise ValueError("The sign outline needs at least three nodes.")
+                points = np.asarray(outline, dtype=np.float64)
+                if not np.all(np.isfinite(points)) or np.any(np.ptp(points, axis=0) <= 0):
+                    raise ValueError("The sign outline must have finite coordinates and nonzero dimensions.")
+                width_mm, height_mm, _ = self.project.dimensions_for(path, outline, image.size)
+                pixels = [(u * image.width, v * image.height) for u, v in outline]
+                mask = Image.new("L", image.size)
+                ImageDraw.Draw(mask).polygon(pixels, fill=255)
+                image = Image.composite(image, Image.new("RGBA", image.size), mask)
+                bounds = (min(x for x, _ in pixels), min(y for _, y in pixels),
+                          max(x for x, _ in pixels), max(y for _, y in pixels))
+                cropped = image.transform(
+                    (max(1, math.ceil(bounds[2] - bounds[0])),
+                     max(1, math.ceil(bounds[3] - bounds[1]))),
+                    Image.Transform.EXTENT, bounds, Image.Resampling.BICUBIC)
+                signs.append((path, cropped, width_mm, height_mm))
+            except (OSError, ValueError, RuntimeError, Image.DecompressionBombError) as exc:
+                show_message(self, "Preview failed", f"Could not preview {os.path.basename(path)}:\n{exc}")
+                return
+        SignGridPreview(self, signs, on_options_save=self._on_options_save)
+
+    def export_edited(self):
+        paths = self._export_paths()
         if not paths:
             show_message(self, "Nothing to export", "No staged signs are selected for export.")
             return
@@ -1313,7 +1577,7 @@ class ImagePanel(tk.Frame):
                                self._blank, self._width, key in self._collapsed,
                                lambda k=key: self._toggle(k), empty_text, self._selected, self.select,
                                self.project.edited_images, self._stage_icons, self.toggle_staged,
-                               self._stage_hover_icons)
+                               self._stage_hover_icons, self.scroll.set_thumbnail)
             group.pack(fill="x")
             self._groups.append(group)
         self.scroll.canvas.yview_moveto(0)
@@ -1822,7 +2086,8 @@ class SignEditor(tk.Frame):
         modelling.add(self.model_preview, minsize=80, stretch="always")
 
         self.image_panel = ImagePanel(paned, project, self.loader, self._load_image,
-                          self._resolve_unsaved, self._mark_unsaved)
+                          self._resolve_unsaved, self._mark_unsaved, self.save_sign,
+                          self._save_preview_options)
         paned.add(self.image_panel, minsize=260, width=480, stretch="always")
         paned.add(modelling, minsize=260, stretch="always")
 
@@ -1889,6 +2154,17 @@ class SignEditor(tk.Frame):
         self._saved_sign_state = self._capture_sign_state()
         self._dirty = False
         self._save_status.configure(text="SAVED")
+        return True
+
+    def _save_preview_options(self, path):
+        if not self.save_sign():
+            return False
+        if path == self._active_path and self.model_preview._image is not None:
+            width, height, linked = self.project.dimensions_for(
+                path, self.model_preview._outline, self.model_preview._image.size)
+            thickness, bolts = self.project.settings_for(path)
+            self.model_preview.request(self.model_preview._image, self.model_preview._outline,
+                                       width, height, linked, thickness, bolts)
         return True
 
     def _restore_saved_sign_state(self):

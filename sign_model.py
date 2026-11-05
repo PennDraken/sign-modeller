@@ -277,7 +277,7 @@ UP_AXIS_ROTATIONS = {
 
 
 def export_sign_glb(path, image, outline, depth, width_mm, height_mm, show_bolts=True, up_axis="Z"):
-    """Export one sign as a GLB scene with textured faces and separate solid surfaces."""
+    """Export one mesh object with separate material primitives for all sign parts."""
     import trimesh
 
     front, back, sides, texture = create_extruded_meshes(
@@ -292,6 +292,14 @@ def export_sign_glb(path, image, outline, depth, width_mm, height_mm, show_bolts
                            node_name="pole-bolts")
     transform = np.eye(4)
     transform[:3, :3] = UP_AXIS_ROTATIONS[up_axis]
-    scene.apply_transform(transform)
-    scene.export(path, file_type="glb")
+    for geometry in scene.geometry.values():
+        geometry.apply_transform(transform)
+
+    def combine_sign_parts(tree):
+        primitives = [primitive for mesh in tree["meshes"] for primitive in mesh["primitives"]]
+        tree["meshes"] = [{"name": "Sign", "primitives": primitives}]
+        tree["nodes"] = [{"name": "Sign", "mesh": 0}]
+        tree["scenes"] = [{"nodes": [0]}]
+
+    scene.export(path, file_type="glb", tree_postprocessor=combine_sign_parts)
     return path
