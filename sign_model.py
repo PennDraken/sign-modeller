@@ -3,10 +3,7 @@ import math
 import os
 
 import numpy as np
-import open3d as o3d
-import trimesh
 from PIL import Image
-from skimage.measure import approximate_polygon, find_contours
 
 MODEL_WIDTH_MM = 1000.0
 MM_PER_3D_UNIT = 1000.0
@@ -16,6 +13,8 @@ _POLE_BOLT_TEXTURE = None
 
 def extract_outline(image, max_nodes=160):
     """Return the largest external alpha contour as normalized image coordinates."""
+    from skimage.measure import approximate_polygon, find_contours
+
     rgba = image.convert("RGBA")
     alpha = np.asarray(rgba.getchannel("A"))
     mask = np.pad(alpha > 24, 1, constant_values=False).astype(np.uint8)
@@ -63,6 +62,24 @@ def dominant_color(image):
     return tuple(palette[index * 3:index * 3 + 3])
 
 
+def _texture_rgb_with_nearest_color(image):
+    rgba = np.asarray(image.convert("RGBA"), dtype=np.uint8)
+    rgb = rgba[:, :, :3].astype(np.float32)
+    alpha = rgba[:, :, 3:4].astype(np.float32) / 255.0
+    opaque = rgba[:, :, 3] == 255
+    if not np.any(opaque):
+        opaque = rgba[:, :, 3] > 0
+    if np.any(opaque):
+        from scipy.ndimage import distance_transform_edt
+
+        nearest = distance_transform_edt(~opaque, return_distances=False, return_indices=True)
+        matte = rgb[tuple(nearest)]
+    else:
+        matte = np.full_like(rgb, 255)
+    composited = rgb * alpha + matte * (1 - alpha)
+    return np.ascontiguousarray(np.uint8(np.rint(np.clip(composited, 0, 255))))
+
+
 def _cross(a, b, c):
     return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 
@@ -107,8 +124,10 @@ def _triangulate(points):
     return triangles
 
 
-def create_extruded_meshes(image, outline, depth=4.0, width_mm=MODEL_WIDTH_MM, height_mm=None):
+def create_extruded_meshes(image, outline, depth=10.0, width_mm=450.0, height_mm=None):
     """Build sign meshes in meters from millimeter dimensions, with a UV-textured front."""
+    import open3d as o3d
+
     if len(outline) < 3:
         raise ValueError("The sign outline needs at least three nodes.")
 
@@ -139,10 +158,7 @@ def create_extruded_meshes(image, outline, depth=4.0, width_mm=MODEL_WIDTH_MM, h
     uv_points = [(float(u), 1.0 - float(v)) for u, v in outline]
     cap_uvs = [uv_points[index] for face in cap_faces for index in face]
 
-    source_rgba = np.asarray(rgba, dtype=np.float32)
-    alpha = source_rgba[:, :, 3:4] / 255.0
-    texture_rgb = source_rgba[:, :, :3] * alpha + side_color.reshape(1, 1, 3) * 255 * (1 - alpha)
-    texture = o3d.geometry.Image(np.ascontiguousarray(np.uint8(np.clip(texture_rgb, 0, 255))))
+    texture = o3d.geometry.Image(_texture_rgb_with_nearest_color(rgba))
 
     front = o3d.geometry.TriangleMesh()
     front.vertices = o3d.utility.Vector3dVector(np.asarray(cap_vertices[:len(points)], dtype=np.float64))
@@ -187,6 +203,8 @@ def create_extruded_meshes(image, outline, depth=4.0, width_mm=MODEL_WIDTH_MM, h
 
 def create_pole_bolts(width_mm, height_mm, depth, bolt_size_mm=20.0, edge_offset_mm=50.0):
     """Create bolt meshes in meters, centered 50 mm from the sign ends."""
+    import open3d as o3d
+
     global _POLE_BOLT_TEXTURE
     if _POLE_BOLT_TEXTURE is None:
         with Image.open(POLE_BOLT_TEXTURE_PATH) as image:
@@ -222,6 +240,8 @@ def create_pole_bolts(width_mm, height_mm, depth, bolt_size_mm=20.0, edge_offset
 
 
 def _to_trimesh(mesh, name, texture=None, alpha_mode="OPAQUE"):
+    import trimesh
+
     faces = np.asarray(mesh.triangles, dtype=np.int64)
     if texture is not None:
         uv = np.asarray(mesh.triangle_uvs, dtype=np.float64).reshape(-1, 2)
@@ -258,6 +278,8 @@ UP_AXIS_ROTATIONS = {
 
 def export_sign_glb(path, image, outline, depth, width_mm, height_mm, show_bolts=True, up_axis="Z"):
     """Export one sign as a GLB scene with textured faces and separate solid surfaces."""
+    import trimesh
+
     front, back, sides, texture = create_extruded_meshes(
         image, outline, depth=depth, width_mm=width_mm, height_mm=height_mm)
     scene = trimesh.Scene()

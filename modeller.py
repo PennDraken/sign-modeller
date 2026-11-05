@@ -15,7 +15,6 @@ from tkinter import font as tkfont
 from urllib.parse import urlparse
 
 import numpy as np
-import open3d as o3d
 from PIL import Image, ImageOps, ImageTk
 
 import fetch_images_on_site as fetcher
@@ -38,10 +37,10 @@ WHEEL_PAN = 80
 ORBIT_SENSITIVITY = 1.4
 WHEEL_ZOOM_SENSITIVITY = 4.0
 THUMB_WORKERS = 3
-DEFAULT_SIGN_THICKNESS = 4.0
+DEFAULT_SIGN_THICKNESS = 10.0
 MIN_SIGN_THICKNESS = 0.1
 MAX_SIGN_THICKNESS = 500.0
-DEFAULT_SIGN_WIDTH = sign_model.MODEL_WIDTH_MM
+DEFAULT_SIGN_WIDTH = 450.0
 MIN_SIGN_DIMENSION = 1.0
 MAX_SIGN_DIMENSION = 100000.0
 LEGACY_THICKNESS_DEFAULT = 0.04
@@ -1016,6 +1015,7 @@ class ImagePanel(tk.Frame):
         self._selected = None
         self._collapsed = set()
         self._groups = []
+        self._all_sections = []
         self._sections = []
         self._pages = [[]]
         self._page = 0
@@ -1040,6 +1040,14 @@ class ImagePanel(tk.Frame):
         row.pack(fill="x", padx=8, pady=8)
         for text, command in actions:
             make_button(row, text, command).pack(side="left", padx=(0, 6))
+        row = tk.Frame(self.toolbar)
+        row.pack(fill="x", padx=8, pady=(0, 8))
+        tk.Label(row, text="SEARCH").pack(side="left", padx=(0, 6))
+        self._search_var = tk.StringVar(self)
+        self.search_entry = make_entry(row, textvariable=self._search_var)
+        self.search_entry.pack(side="left", fill="x", expand=True, ipady=3)
+        self.search_entry.bind("<Escape>", lambda e: self._search_var.set(""))
+        make_button(row, "CLEAR", lambda: self._search_var.set("")).pack(side="left", padx=(6, 0))
         make_separator(self.toolbar).pack(fill="x")
 
         self.empty = tk.Frame(self)
@@ -1080,6 +1088,7 @@ class ImagePanel(tk.Frame):
         self._edited_paths = []
 
         self.scroll = ScrollFrame(self, on_width=self._on_width)
+        self._search_var.trace_add("write", self._apply_search)
         self.refresh()
 
     def _on_width(self, width):
@@ -1183,6 +1192,8 @@ class ImagePanel(tk.Frame):
             self._on_stage_change()
 
     def _open_staged(self, path):
+        if self._search_var.get() and not any(path in section[2] for section in self._sections):
+            self._search_var.set("")
         for page, chunks in enumerate(self._pages):
             if any(path in section[2][start:end] for section, start, end in chunks):
                 self._go_to(page)
@@ -1293,6 +1304,8 @@ class ImagePanel(tk.Frame):
         for child in self.scroll.inner.winfo_children():
             child.destroy()
         self._groups = []
+        if not self._sections:
+            tk.Label(self.scroll.inner, text="NO MATCHING IMAGES").pack(padx=8, pady=16)
         for i, ((key, title, paths, empty_text), start, end) in enumerate(self._pages[self._page]):
             if i:
                 make_separator(self.scroll.inner).pack(fill="x")
@@ -1317,6 +1330,10 @@ class ImagePanel(tk.Frame):
         self.empty.place_forget()
 
         if not (self.project.images or self.project.folders):
+            self._all_sections = []
+            self._sections = []
+            self._pages = [[]]
+            self._page = 0
             self.empty.place(relx=0.5, rely=0.5, anchor="center")
             return
 
@@ -1324,14 +1341,24 @@ class ImagePanel(tk.Frame):
         self.footer.pack(side="bottom", fill="x")
         self.scroll.pack(fill="both", expand=True)
 
-        self._sections = []
+        self._all_sections = []
         if self.project.images:
-            self._sections.append(("", "IMAGES", list(self.project.images), "(none)"))
+            self._all_sections.append(("", "IMAGES", list(self.project.images), "(none)"))
         for folder in self.project.folders:
-            self._sections.append((folder, f"FOLDER {shorten_left(folder, 60)}", list_folder_images(folder),
+            self._all_sections.append((folder, f"FOLDER {shorten_left(folder, 60)}", list_folder_images(folder),
                                    "(folder is empty or missing)"))
+        self._apply_search(reset_page=False)
+
+    def _apply_search(self, *args, reset_page=True):
+        """Filter cached image collections by filename before paginating."""
+        query = self._search_var.get().strip().casefold()
+        self._sections = []
+        for key, title, paths, empty_text in self._all_sections:
+            matches = [path for path in paths if query in os.path.basename(path).casefold()] if query else paths
+            if matches or not query:
+                self._sections.append((key, title, matches, empty_text))
         self._paginate()
-        self._page = min(self._page, len(self._pages) - 1)
+        self._page = 0 if reset_page else min(self._page, len(self._pages) - 1)
         self._render_page()
 
     def _save_and_refresh(self, change):
@@ -1429,6 +1456,7 @@ class Open3DPreview(tk.Frame):
         self._after_id = None
         self._camera_after_id = None
         self._error = None
+        self._o3d = None
         self._app = None
         self._window = None
         self._widget = None
@@ -1539,6 +1567,9 @@ class Open3DPreview(tk.Frame):
         if not self.winfo_exists():
             return
         try:
+            import open3d as o3d
+
+            self._o3d = o3d
             self._app = o3d.visualization.gui.Application.instance
             if not _O3D_GUI_INITIALIZED:
                 self._app.initialize()
@@ -1546,6 +1577,7 @@ class Open3DPreview(tk.Frame):
             self._window = self._app.create_window("Sign Modeller Internal Preview", 1280, 720)
             self._widget = o3d.visualization.gui.SceneWidget()
             self._scene = o3d.visualization.rendering.Open3DScene(self._window.renderer)
+            self._scene.set_background(np.asarray([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
             self._widget.scene = self._scene
             self._window.add_child(self._widget)
             self._widget.frame = self._window.content_rect
@@ -1593,6 +1625,7 @@ class Open3DPreview(tk.Frame):
             self._show_message("NO VALID SIGN OUTLINE")
             return
         try:
+            o3d = self._o3d
             front, back, sides, texture = sign_model.create_extruded_meshes(
                 self._image, self._outline, depth=self._thickness,
                 width_mm=self._width_mm, height_mm=self._height_mm)
@@ -1715,7 +1748,7 @@ class Open3DPreview(tk.Frame):
         far = max(near + 1.0 / sign_model.MM_PER_3D_UNIT,
               self._camera_distance + float(np.max(extent)) * 10.0)
         camera.set_projection(45.0, width / height, near, far,
-                      o3d.visualization.rendering.Camera.FovType.Vertical)
+                    self._o3d.visualization.rendering.Camera.FovType.Vertical)
         pixels = np.asarray(self._app.render_to_image(self._scene, width, height))
         if np.issubdtype(pixels.dtype, np.floating):
             pixels = pixels * 255 if pixels.max(initial=0) <= 1 else pixels
@@ -1799,6 +1832,13 @@ class SignEditor(tk.Frame):
             return True
         if not self._resolve_unsaved(reload_current=False):
             return False
+        if self._active_path is not None and path not in self.project.edited_images:
+            dimensions = self.project.data["dimensions"].get(self._active_path)
+            if dimensions is not None:
+                self.project.data["dimensions"][path] = copy.deepcopy(dimensions)
+            thickness, show_bolts = self.project.settings_for(self._active_path)
+            self.project.set_thickness(path, thickness)
+            self.project.set_show_bolts(path, show_bolts)
         self._active_path = path
         self._loading_image = True
         self.canvas_view.load(path, self.project.shape_for(path))
