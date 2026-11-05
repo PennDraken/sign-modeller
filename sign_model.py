@@ -245,7 +245,18 @@ def _to_trimesh(mesh, name, texture=None, alpha_mode="OPAQUE"):
     return trimesh.Trimesh(vertices=vertices, faces=faces, visual=visual, process=False)
 
 
-def export_sign_glb(path, image, outline, depth, width_mm, height_mm, show_bolts=True):
+# Rotations taking the native sign up (+Z, front facing -Y) to the chosen up axis.
+UP_AXIS_ROTATIONS = {
+    "X": ((0, 0, 1), (0, 1, 0), (-1, 0, 0)),
+    "Y": ((1, 0, 0), (0, 0, 1), (0, -1, 0)),
+    "Z": ((1, 0, 0), (0, 1, 0), (0, 0, 1)),
+    "-X": ((0, 0, -1), (0, 1, 0), (1, 0, 0)),
+    "-Y": ((1, 0, 0), (0, 0, -1), (0, 1, 0)),
+    "-Z": ((1, 0, 0), (0, -1, 0), (0, 0, -1)),
+}
+
+
+def export_sign_glb(path, image, outline, depth, width_mm, height_mm, show_bolts=True, up_axis="Z"):
     """Export one sign as a GLB scene with textured faces and separate solid surfaces."""
     front, back, sides, texture = create_extruded_meshes(
         image, outline, depth=depth, width_mm=width_mm, height_mm=height_mm)
@@ -257,5 +268,8 @@ def export_sign_glb(path, image, outline, depth, width_mm, height_mm, show_bolts
         bolts, bolt_texture = create_pole_bolts(width_mm, height_mm, depth)
         scene.add_geometry(_to_trimesh(bolts, "Pole Bolt", bolt_texture, alpha_mode="BLEND"),
                            node_name="pole-bolts")
+    transform = np.eye(4)
+    transform[:3, :3] = UP_AXIS_ROTATIONS[up_axis]
+    scene.apply_transform(transform)
     scene.export(path, file_type="glb")
     return path

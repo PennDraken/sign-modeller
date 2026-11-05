@@ -32,6 +32,7 @@ PREVIEW_SIZE = 64
 PREVIEW_CELL_WIDTH = PREVIEW_SIZE + 2 * CELL_PAD + 4
 IMAGES_PER_PAGE = 100
 MAX_ZOOM = 32.0
+PAN_MARGIN = 120  # screen pixels the view may extend past the image edges
 ZOOM_STEP = 1.2
 WHEEL_PAN = 80
 ORBIT_SENSITIVITY = 1.4
@@ -171,6 +172,9 @@ class Project:
         self.data.setdefault("sign_settings", {})
         self.data.setdefault("show_bolts", True)
         self.data.setdefault("edited_images", [])
+        self.data.setdefault("export_excluded", [])
+        if self.data.get("export_up_axis") not in sign_model.UP_AXIS_ROTATIONS:
+            self.data["export_up_axis"] = "Z"
         if self.data.get("thickness_unit") != "mm":
             try:
                 legacy_thickness = float(self.data.get("thickness", LEGACY_THICKNESS_DEFAULT))
@@ -196,6 +200,10 @@ class Project:
     @property
     def edited_images(self):
         return self.data["edited_images"]
+
+    @property
+    def export_excluded(self):
+        return self.data["export_excluded"]
 
     @property
     def last_opened(self):
@@ -398,12 +406,20 @@ class Modal(tk.Toplevel):
 
 
 class MessageDialog(Modal):
-    def __init__(self, parent, title, text):
+    def __init__(self, parent, title, text, folder=None):
         super().__init__(parent, title)
         tk.Label(self, text=text, justify="left", wraplength=420).pack(padx=20, pady=(20, 12), anchor="w")
-        ok = make_button(self, "OK", self.destroy)
-        ok.pack(pady=(0, 20))
+        buttons = tk.Frame(self)
+        buttons.pack(pady=(0, 20))
+        make_button(buttons, "OK", self.destroy).pack(side="left")
+        if folder:
+            make_button(buttons, "OPEN FOLDER IN EXPLORER",
+                        lambda: self._open_folder(folder)).pack(side="left", padx=(8, 0))
         self.bind("<Return>", lambda e: self.destroy())
+
+    def _open_folder(self, folder):
+        os.startfile(folder)
+        self.destroy()
 
 
 class UnsavedChangesDialog(Modal):
@@ -439,8 +455,8 @@ class ExportConflictDialog(Modal):
         self.destroy()
 
 
-def show_message(parent, title, text):
-    MessageDialog(parent, title, text).show()
+def show_message(parent, title, text, folder=None):
+    MessageDialog(parent, title, text, folder).show()
 
 
 class PromptDialog(Modal):
@@ -624,13 +640,16 @@ class ImageCanvas(tk.Canvas):
         return min(w / iw, h / ih, 1.0)
 
     def _clamp(self):
-        """Keep the scale in range; center axes smaller than the view, otherwise keep the image in view."""
+        """Keep the scale in range and the image in view, allowing a margin past its edges."""
         w, h = self._view_size()
         iw, ih = self._image.size
         self._scale = min(max(self._scale, self._min_scale()), MAX_ZOOM)
         vw, vh = w / self._scale, h / self._scale
-        self._ox = (iw - vw) / 2 if vw >= iw else min(max(self._ox, 0.0), iw - vw)
-        self._oy = (ih - vh) / 2 if vh >= ih else min(max(self._oy, 0.0), ih - vh)
+        margin = PAN_MARGIN / self._scale
+        self._ox = min(max(self._ox, min(0.0, (iw - vw) / 2) - margin),
+                       max(iw - vw, (iw - vw) / 2) + margin)
+        self._oy = min(max(self._oy, min(0.0, (ih - vh) / 2) - margin),
+                       max(ih - vh, (ih - vh) / 2) + margin)
 
     def _redraw(self):
         self.delete("all")
@@ -641,7 +660,10 @@ class ImageCanvas(tk.Canvas):
             return
         if self._needs_fit and w > 1:
             self._needs_fit = False
-            self._scale = 0.0  # clamped up to the fit scale
+            self._scale = self._min_scale()
+            iw, ih = self._image.size
+            self._ox = (iw - w / self._scale) / 2
+            self._oy = (ih - h / self._scale) / 2
         self._clamp()
 
         s = self._scale
@@ -1040,7 +1062,21 @@ class ImagePanel(tk.Frame):
         self.staging_scroll = ScrollFrame(self.footer, on_width=self._on_staging_width)
         self.staging_scroll.canvas.configure(height=3 * (PREVIEW_SIZE + 8))
         self.staging_scroll.pack(fill="x", padx=8)
-        make_button(self.footer, "EXPORT GLB", self.export_edited).pack(anchor="e", padx=8, pady=6)
+        export_row = tk.Frame(self.footer)
+        export_row.pack(fill="x", padx=8, pady=6)
+        tk.Label(export_row, text="UP-AXIS").pack(side="left", padx=(0, 6))
+        self._up_axis_var = tk.StringVar(self, value=self.project.data["export_up_axis"])
+        self._up_axis_buttons = []
+        for axis in ("X", "Y", "Z", "-X", "-Y", "-Z"):
+            button = tk.Radiobutton(export_row, text=axis, value=axis, variable=self._up_axis_var,
+                                    command=self._up_axis_changed, indicatoron=False, width=3,
+                                    bg=BG, fg=FG, selectcolor=FG, activebackground=FG,
+                                    activeforeground=BG, relief="flat", bd=1, highlightthickness=1,
+                                    highlightbackground=FG, cursor="hand2")
+            button.pack(side="left", padx=(0, 2))
+            self._up_axis_buttons.append(button)
+        make_button(export_row, "EXPORT GLB", self.export_edited).pack(side="right")
+        self._style_up_axis()
         self._edited_paths = []
 
         self.scroll = ScrollFrame(self, on_width=self._on_width)
@@ -1051,7 +1087,29 @@ class ImagePanel(tk.Frame):
         for group in self._groups:
             group.layout(width)
 
+    def _style_up_axis(self):
+        current = self._up_axis_var.get()
+        for button in self._up_axis_buttons:
+            button.configure(fg=BG if button.cget("value") == current else FG)
+
+    def _up_axis_changed(self):
+        self.project.data["export_up_axis"] = self._up_axis_var.get()
+        self._style_up_axis()
+        if self._on_stage_change:
+            self._on_stage_change()
+
+    def _toggle_export(self, path, var):
+        if var.get():
+            if path in self.project.export_excluded:
+                self.project.export_excluded.remove(path)
+        elif path not in self.project.export_excluded:
+            self.project.export_excluded.append(path)
+        if self._on_stage_change:
+            self._on_stage_change()
+
     def refresh_edited_state(self):
+        self._up_axis_var.set(self.project.data["export_up_axis"])
+        self._style_up_axis()
         edited = set(self.project.edited_images)
         for group in self._groups:
             group.set_edited_paths(edited)
@@ -1066,16 +1124,24 @@ class ImagePanel(tk.Frame):
     def _make_staged_row(self, path):
         row = tk.Frame(self.staging_scroll.inner, bg=BG, cursor="arrow")
         row.pack(fill="x", pady=4)
-        row.columnconfigure(1, weight=1)
+        row.columnconfigure(2, weight=1)
+        export_var = tk.BooleanVar(row, value=path not in self.project.export_excluded)
+        check = tk.Checkbutton(row, variable=export_var,
+                               command=lambda: self._toggle_export(path, export_var),
+                               bg=BG, fg=FG, activebackground=BG, activeforeground=FG,
+                               selectcolor=BG, relief="flat", bd=0, highlightthickness=0,
+                               cursor="hand2")
+        check._var = export_var
+        check.grid(row=0, column=0, sticky="w", padx=(0, 4))
         thumb = tk.Label(row, image=self._blank, width=PREVIEW_SIZE, height=PREVIEW_SIZE,
                          bg=BG, bd=0)
-        thumb.grid(row=0, column=0, sticky="w")
+        thumb.grid(row=0, column=1, sticky="w")
         name = tk.Label(row, text=os.path.basename(path), bg=BG, fg=FG,
                         width=1, anchor="w", justify="left")
-        name.grid(row=0, column=1, sticky="ew", padx=8)
+        name.grid(row=0, column=2, sticky="ew", padx=8)
         outline = tk.Frame(row, bg=FG, width=20, height=20, padx=1, pady=1, cursor="hand2")
         outline.pack_propagate(False)
-        outline.grid(row=0, column=2, sticky="e")
+        outline.grid(row=0, column=3, sticky="e")
         button = tk.Button(outline, image=self._stage_icons[1], command=lambda: self.toggle_staged(path),
                            bg=BG, fg=FG, activebackground=FG, activeforeground=BG,
                            relief="flat", bd=0, highlightthickness=0, padx=0, pady=0, cursor="hand2")
@@ -1098,7 +1164,7 @@ class ImagePanel(tk.Frame):
 
     def _on_staging_width(self, width):
         for _, _, name, _, _ in self._staged_rows.values():
-            name.configure(wraplength=max(40, width - PREVIEW_SIZE - 52))
+            name.configure(wraplength=max(40, width - PREVIEW_SIZE - 80))
 
     def _style_staging_remove(self, button, hovered):
         icons = self._stage_hover_icons if hovered else self._stage_icons
@@ -1108,6 +1174,8 @@ class ImagePanel(tk.Frame):
         path = os.path.abspath(path)
         if path in self.project.edited_images:
             self.project.edited_images.remove(path)
+            if path in self.project.export_excluded:
+                self.project.export_excluded.remove(path)
         else:
             self.project.edited_images.append(path)
         self.refresh_edited_state()
@@ -1122,10 +1190,13 @@ class ImagePanel(tk.Frame):
                 return
 
     def export_edited(self):
-        paths = [path for path in self.project.edited_images if os.path.isfile(path)]
+        excluded = set(self.project.export_excluded)
+        paths = [path for path in self.project.edited_images
+                 if path not in excluded and os.path.isfile(path)]
         if not paths:
-            show_message(self, "Staging area empty", "No signs staged for export.")
+            show_message(self, "Nothing to export", "No staged signs are selected for export.")
             return
+        up_axis = self.project.data["export_up_axis"]
         destination = filedialog.askdirectory(parent=self, title="Export staged GLB signs to",
                                               mustexist=True)
         if not destination:
@@ -1164,13 +1235,14 @@ class ImagePanel(tk.Frame):
                 width_mm, height_mm, _ = self.project.dimensions_for(path, outline, image.size)
                 thickness, show_bolts = self.project.settings_for(path)
                 sign_model.export_sign_glb(
-                    target, image, outline, thickness, width_mm, height_mm, show_bolts)
+                    target, image, outline, thickness, width_mm, height_mm, show_bolts, up_axis)
                 exported += 1
             except (OSError, ValueError, RuntimeError) as exc:
                 show_message(self, "Export failed", f"Could not export {os.path.basename(path)}:\n{exc}")
                 return
 
-        show_message(self, "Export complete", f"Exported {exported} GLB model(s); skipped {skipped}.")
+        show_message(self, "Export complete", f"Exported {exported} GLB model(s); skipped {skipped}.",
+                     destination)
 
     def select(self, path):
         if path == self._selected:
@@ -1683,7 +1755,7 @@ class Open3DPreview(tk.Frame):
 
 class SignEditor(tk.Frame):
     SIGN_DATA_KEYS = ("shapes", "dimensions", "sign_settings",
-                      "edited_images")
+                      "edited_images", "export_excluded", "export_up_axis")
 
     def __init__(self, parent, app, project):
         super().__init__(parent)
