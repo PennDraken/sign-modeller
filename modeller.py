@@ -9,6 +9,7 @@ import re
 import threading
 import time
 import tkinter as tk
+import uuid
 from io import BytesIO
 from tkinter import filedialog, ttk
 from tkinter import font as tkfont
@@ -18,7 +19,9 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 
 import fetch_images_on_site as fetcher
+import modeldesk_export
 import sign_model
+import sign_composition
 
 BG = "#000000"
 FG = "#FFFFFF"
@@ -144,6 +147,8 @@ def on_mousewheel(event):
     except (tk.TclError, AttributeError, KeyError):
         return
     while widget is not None:
+        if isinstance(widget, tk.Listbox):
+            return
         if isinstance(widget, (ScrollFrame, ImageCanvas, Open3DPreview)):
             widget.scroll(event)
             return
@@ -174,6 +179,7 @@ class Project:
         self.data.setdefault("show_bolts", True)
         self.data.setdefault("edited_images", [])
         self.data.setdefault("export_excluded", [])
+        self.data.setdefault("compositions", {})
         if self.data.get("export_up_axis") not in sign_model.UP_AXIS_ROTATIONS:
             self.data["export_up_axis"] = "Z"
         if self.data.get("thickness_unit") != "mm":
@@ -345,6 +351,44 @@ class Project:
     def set_shape(self, path, outline):
         self.data["shapes"][os.path.abspath(path)] = outline
 
+    def composition_for(self, path):
+        return self.data["compositions"].get(os.path.abspath(path))
+
+    def sign_name(self, path):
+        composition = self.composition_for(path)
+        return composition["name"] if composition else os.path.basename(path)
+
+    def load_sign(self, path):
+        composition = self.composition_for(path)
+        if composition:
+            return sign_composition.render_composition(composition, self.shape_for(path))
+        with Image.open(path) as source:
+            return source.convert("RGBA")
+
+    def create_composition(self, path, name):
+        path = os.path.abspath(path)
+        original = self.composition_for(path)
+        if original:
+            composition = copy.deepcopy(original)
+            composition["name"] = name
+        else:
+            composition = {"name": name, "base": path, "layers": []}
+        with Image.open(composition["base"]) as source:
+            outline = copy.deepcopy(self.shape_for(path))
+            if outline is None:
+                outline = sign_model.extract_outline(source)
+            if len(outline) < 3:
+                raise ValueError("The background needs a visible sign outline.")
+            dimensions = self.dimensions_for(path, outline, source.size)
+        key = os.path.abspath(os.path.join(self.path, "compositions", f"{uuid.uuid4().hex}.png"))
+        self.data["compositions"][key] = composition
+        self.set_shape(key, outline)
+        self.set_dimensions(key, *dimensions)
+        thickness, bolts = self.settings_for(path)
+        self.set_thickness(key, thickness)
+        self.set_show_bolts(key, bolts)
+        return key
+
 
 # ---------------------------------------------------------------- generic widgets
 
@@ -491,8 +535,8 @@ class UnsavedChangesDialog(Modal):
 
 
 class ExportConflictDialog(Modal):
-    def __init__(self, parent, filename):
-        super().__init__(parent, "GLB file already exists")
+    def __init__(self, parent, filename, kind="GLB file"):
+        super().__init__(parent, f"{kind} already exists")
         tk.Label(self, text=f"{filename} already exists. Replace it?", anchor="w").pack(
             fill="x", padx=20, pady=(20, 16))
         buttons = tk.Frame(self)
@@ -542,15 +586,37 @@ class ThumbnailLoader:
         self._results = queue.Queue()
         self._cache = {}
         self._callbacks = {}
+        self._closed = False
         for _ in range(THUMB_WORKERS):
             threading.Thread(target=self._work, daemon=True).start()
-        self._widget.after(50, self._poll)
+        self._poll_id = self._widget.after(50, self._poll)
+        self._widget.bind("<Destroy>", self._on_destroy, add="+")
 
-    def request(self, path, callback):
-        try:
-            key = (path, os.path.getmtime(path))
-        except OSError:
-            key = (path, None)
+    def _on_destroy(self, event):
+        if event.widget is self._widget:
+            self._closed = True
+            if self._poll_id is not None:
+                self._widget.after_cancel(self._poll_id)
+            self.cancel_pending()
+            for _ in range(THUMB_WORKERS):
+                self._requests.put(None)
+
+    def request(self, path, callback, composition=None, outline=None):
+        if composition is not None:
+            recipe = json.dumps((composition, outline), sort_keys=True)
+            dependencies = [composition["base"], *(layer["path"] for layer in composition["layers"])]
+            stamps = []
+            for dependency in dependencies:
+                try:
+                    stamps.append(os.stat(dependency).st_mtime_ns)
+                except OSError:
+                    stamps.append(None)
+            key = (path, recipe, tuple(stamps))
+        else:
+            try:
+                key = (path, os.path.getmtime(path))
+            except OSError:
+                key = (path, None)
         if key in self._cache:
             callback(self._cache[key])
             return
@@ -571,16 +637,25 @@ class ThumbnailLoader:
         size = (self._size, self._size)
         while True:
             key = self._requests.get()
+            if key is None:
+                return
             try:
-                with Image.open(key[0]) as img:
-                    img.draft("RGB", size)
+                if len(key) == 3:
+                    composition, outline = json.loads(key[1])
+                    img = sign_composition.render_composition(composition, outline)
                     img.thumbnail(size)
                     thumb = flatten(img)
+                else:
+                    with Image.open(key[0]) as img:
+                        img.draft("RGB", size)
+                        img.thumbnail(size)
+                        thumb = flatten(img)
             except (OSError, ValueError, Image.DecompressionBombError):
                 thumb = None
             self._results.put((key, thumb))
 
     def _poll(self):
+        self._poll_id = None
         # Bounded per tick so creating many PhotoImages never stalls the UI.
         deadline = time.perf_counter() + 0.012
         while time.perf_counter() < deadline:
@@ -595,7 +670,8 @@ class ThumbnailLoader:
                     callback(photo)
                 except tk.TclError:
                     pass  # target widget was destroyed
-        self._widget.after(10 if not self._results.empty() else 50, self._poll)
+        if not self._closed:
+            self._poll_id = self._widget.after(10 if not self._results.empty() else 50, self._poll)
 
 
 # ---------------------------------------------------------------- image canvas
@@ -608,6 +684,7 @@ class ImageCanvas(tk.Canvas):
         self._image = None
         self._source = None
         self._outline = []
+        self._outline_edit = True
         self._path = None
         self._on_change = on_change
         self._drag_node = None
@@ -639,6 +716,10 @@ class ImageCanvas(tk.Canvas):
     # -- loading
 
     def load(self, path, outline=None):
+        token = self._prepare_load(path)
+        threading.Thread(target=self._load_worker, args=(path, outline, token), daemon=True).start()
+
+    def _prepare_load(self, path):
         self._token = token = object()
         self._image = None
         self._source = None
@@ -647,9 +728,9 @@ class ImageCanvas(tk.Canvas):
         self._name = os.path.basename(path)
         self._message = f"LOADING {self._name} ..."
         self._redraw()
-        threading.Thread(target=self._load_worker, args=(path, outline, token), daemon=True).start()
         if self._poll_id is None:
             self._poll_id = self.after(30, self._poll)
+        return token
 
     def _load_worker(self, path, saved_outline, token):
         try:
@@ -672,7 +753,7 @@ class ImageCanvas(tk.Canvas):
                 if isinstance(result, Exception):
                     self._message = f"CANNOT OPEN {self._name}\n{result}"
                 else:
-                    self._image, self._source, self._outline = result
+                    self._accept_result(result)
                     self._needs_fit = True
                 self._redraw()
                 if self._source is not None:
@@ -680,6 +761,9 @@ class ImageCanvas(tk.Canvas):
                 return
         except queue.Empty:
             self._poll_id = self.after(30, self._poll)
+
+    def _accept_result(self, result):
+        self._image, self._source, self._outline = result
 
     # -- view math
 
@@ -738,8 +822,9 @@ class ImageCanvas(tk.Canvas):
             for u, v in self._outline:
                 coords.extend(((u * (iw - 1) - self._ox) * s, (v * (ih - 1) - self._oy) * s))
             self.create_line(*coords, coords[0], coords[1], fill=FG, width=2, joinstyle="round")
-            for x, y in zip(coords[::2], coords[1::2]):
-                self.create_oval(x - 5, y - 5, x + 5, y + 5, fill=BG, outline=FG, width=2)
+            if self._outline_edit:
+                for x, y in zip(coords[::2], coords[1::2]):
+                    self.create_oval(x - 5, y - 5, x + 5, y + 5, fill=BG, outline=FG, width=2)
 
         info = self.create_text(8, 8, anchor="nw", fill=FG, font=FONT,
                                 text=f"{self._name}  {iw}x{ih}  {s * 100:.0f}%")
@@ -929,7 +1014,7 @@ class ImageGroup(tk.Frame):
 
     def __init__(self, parent, title, paths, offset, total, loader, blank, width, collapsed, on_toggle,
                  empty_text, selected, on_select, edited_paths, stage_icons, on_stage_toggle,
-                 stage_hover_icons, on_thumbnail=None):
+                 stage_hover_icons, on_thumbnail=None, name_for=None):
         super().__init__(parent)
         self._loader = loader
         self._blank = blank
@@ -940,6 +1025,7 @@ class ImageGroup(tk.Frame):
         self._stage_hover_icons = stage_hover_icons
         self._on_stage_toggle = on_stage_toggle
         self._on_thumbnail = on_thumbnail
+        self._name_for = name_for or os.path.basename
         self._stage_buttons = {}
         self._hovered_paths = set()
         self._hovered_buttons = set()
@@ -1012,7 +1098,7 @@ class ImageGroup(tk.Frame):
                  bd=0, highlightthickness=2,
                  highlightbackground=FG if path in self._edited_paths else BG)
         thumb.pack()
-        name = tk.Label(cell, text=shorten(os.path.basename(path), 9))
+        name = tk.Label(cell, text=shorten(self._name_for(path), 9))
         name.pack(pady=(2, 0), fill="x")
         self._names[path] = name
         self._thumbs[path] = thumb
@@ -1124,7 +1210,7 @@ class SignGridPreview(tk.Toplevel):
             photo = ImageTk.PhotoImage(image.resize(size, Image.Resampling.LANCZOS), master=self)
             self._photos.append(photo)
             item = self._canvas.create_image(x + cell / 2, y + cell / 2, image=photo)
-            details = f"{os.path.basename(path)}  |  {width_mm:g} x {height_mm:g} MM"
+            details = f"{self._project.sign_name(path)}  |  {width_mm:g} x {height_mm:g} MM"
             self._canvas.tag_bind(item, "<Enter>",
                                   lambda event, text=details: self._details.configure(text=text))
             self._canvas.tag_bind(item, "<Button-1>",
@@ -1153,7 +1239,7 @@ class SignGridPreview(tk.Toplevel):
             self._entries[key].insert(0, f"{value:g}")
         self._linked_var.set(linked)
         self._bolts_var.set(bolts)
-        self._details.configure(text=f"{os.path.basename(path)}  |  Changes save automatically")
+        self._details.configure(text=f"{self._project.sign_name(path)}  |  Changes save automatically")
 
     def _commit_options(self, field):
         if self._selected_index is None:
@@ -1212,7 +1298,7 @@ class SignGridPreview(tk.Toplevel):
 
 class ImagePanel(tk.Frame):
     def __init__(self, parent, project, loader, on_select, before_project_write=None,
-                 on_stage_change=None, on_stage_add=None, on_options_save=None):
+                 on_stage_change=None, on_stage_add=None, on_options_save=None, before_render=None):
         super().__init__(parent)
         self.project = project
         self.loader = loader
@@ -1221,6 +1307,7 @@ class ImagePanel(tk.Frame):
         self._on_stage_change = on_stage_change
         self._on_stage_add = on_stage_add
         self._on_options_save = on_options_save
+        self._before_render = before_render
         self._selected = None
         self._collapsed = set()
         self._groups = []
@@ -1300,6 +1387,9 @@ class ImagePanel(tk.Frame):
         export_actions.pack(fill="x", pady=(6, 0))
         make_button(export_actions, "EXPORT GLB", self.export_edited).pack(side="right")
         make_button(export_actions, "PREVIEW", self.preview_edited).pack(side="right", padx=(0, 6))
+        modeldesk_actions = tk.Frame(export_row)
+        modeldesk_actions.pack(fill="x", pady=(6, 0))
+        make_button(modeldesk_actions, "EXPORT MODELDESK", self.export_modeldesk).pack(side="right")
         self._style_up_axis()
         self._edited_paths = []
 
@@ -1311,6 +1401,13 @@ class ImagePanel(tk.Frame):
         self._width = width
         for group in self._groups:
             group.layout(width)
+
+    def request(self, path, callback):
+        composition = self.project.composition_for(path)
+        if composition:
+            self.loader.request(path, callback, composition, self.project.shape_for(path))
+        else:
+            self.loader.request(path, callback)
 
     def _style_up_axis(self):
         current = self._up_axis_var.get()
@@ -1361,7 +1458,7 @@ class ImagePanel(tk.Frame):
         thumb = tk.Label(row, image=self._staging_blank, width=STAGING_PREVIEW_SIZE, height=STAGING_PREVIEW_SIZE,
                          bg=BG, bd=0)
         thumb.grid(row=0, column=1, sticky="w")
-        name = tk.Label(row, text=os.path.basename(path), bg=BG, fg=FG,
+        name = tk.Label(row, text=self.project.sign_name(path), bg=BG, fg=FG,
                         width=1, anchor="w", justify="left")
         name.grid(row=0, column=2, sticky="ew", padx=8)
         outline = tk.Frame(row, bg=FG, width=20, height=20, padx=1, pady=1, cursor="hand2")
@@ -1391,7 +1488,7 @@ class ImagePanel(tk.Frame):
             if photo is not None:
                 self.staging_scroll.set_thumbnail(thumb, photo)
 
-        self.loader.request(path, set_thumb)
+        self.request(path, set_thumb)
 
     def _on_staging_width(self, width):
         for _, _, name, _, _ in self._staged_rows.values():
@@ -1425,13 +1522,15 @@ class ImagePanel(tk.Frame):
                 self._go_to(page)
                 self.select(path)
                 return
+        self.select(path)
 
     def _export_paths(self):
         excluded = set(self.project.export_excluded)
-        return [path for path in self.project.edited_images
-                if path not in excluded and os.path.isfile(path)]
+        return [path for path in self.project.edited_images if path not in excluded]
 
     def preview_edited(self):
+        if self._before_render and not self._before_render():
+            return
         paths = self._export_paths()
         if not paths:
             show_message(self, "Nothing to preview", "No staged signs are selected for export.")
@@ -1439,8 +1538,7 @@ class ImagePanel(tk.Frame):
         signs = []
         for path in paths:
             try:
-                with Image.open(path) as source:
-                    image = source.convert("RGBA")
+                image = self.project.load_sign(path)
                 outline = self.project.shape_for(path)
                 if not outline or len(outline) < 3:
                     outline = sign_model.extract_outline(image)
@@ -1462,27 +1560,41 @@ class ImagePanel(tk.Frame):
                     Image.Transform.EXTENT, bounds, Image.Resampling.BICUBIC)
                 signs.append((path, cropped, width_mm, height_mm))
             except (OSError, ValueError, RuntimeError, Image.DecompressionBombError) as exc:
-                show_message(self, "Preview failed", f"Could not preview {os.path.basename(path)}:\n{exc}")
+                show_message(self, "Preview failed", f"Could not preview {self.project.sign_name(path)}:\n{exc}")
                 return
         SignGridPreview(self, signs, on_options_save=self._on_options_save)
 
     def export_edited(self):
+        self._export_staged(modeldesk=False)
+
+    def export_modeldesk(self):
+        self._export_staged(modeldesk=True)
+
+    def _export_staged(self, modeldesk):
+        if self._before_render and not self._before_render():
+            return
         paths = self._export_paths()
         if not paths:
             show_message(self, "Nothing to export", "No staged signs are selected for export.")
             return
-        up_axis = self.project.data["export_up_axis"]
-        destination = filedialog.askdirectory(parent=self, title="Export staged GLB signs to",
-                                              mustexist=True)
-        if not destination:
-            return
+        if modeldesk:
+            destination = os.path.join(self.project.path, "models_model_desk")
+        else:
+            destination = filedialog.askdirectory(parent=self, title="Export staged GLB signs to",
+                                                  mustexist=True)
+            if not destination:
+                return
 
         used_names = set()
         replace_all = False
         exported = 0
         skipped = 0
         for path in paths:
-            stem = os.path.splitext(os.path.basename(path))[0]
+            stem = self.project.sign_name(path)
+            if modeldesk:
+                stem = stem.partition(".")[0]
+            elif not self.project.composition_for(path):
+                stem = os.path.splitext(stem)[0]
             stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._") or "sign"
             unique_stem = stem
             suffix = 2
@@ -1490,10 +1602,12 @@ class ImagePanel(tk.Frame):
                 unique_stem = f"{stem}_{suffix}"
                 suffix += 1
             used_names.add(unique_stem.lower())
-            target = os.path.join(destination, unique_stem + ".glb")
+            target_name = f"${unique_stem}" if modeldesk else f"{unique_stem}.glb"
+            target = os.path.join(destination, target_name)
 
             if os.path.exists(target) and not replace_all:
-                choice = ExportConflictDialog(self, os.path.basename(target)).show()
+                kind = "Modeldesk folder" if modeldesk else "GLB file"
+                choice = ExportConflictDialog(self, target_name, kind).show()
                 if choice == "cancel":
                     break
                 if choice == "skip":
@@ -1502,21 +1616,26 @@ class ImagePanel(tk.Frame):
                 replace_all = choice == "replace_all"
 
             try:
-                with Image.open(path) as source:
-                    image = source.convert("RGBA")
+                image = self.project.load_sign(path)
                 outline = self.project.shape_for(path)
                 if not outline or len(outline) < 3:
                     outline = sign_model.extract_outline(image)
                 width_mm, height_mm, _ = self.project.dimensions_for(path, outline, image.size)
                 thickness, show_bolts = self.project.settings_for(path)
-                sign_model.export_sign_glb(
-                    target, image, outline, thickness, width_mm, height_mm, show_bolts, up_axis)
+                if modeldesk:
+                    modeldesk_export.export_sign_package(
+                        target, image, outline, thickness, width_mm, height_mm, show_bolts)
+                else:
+                    sign_model.export_sign_glb(
+                        target, image, outline, thickness, width_mm, height_mm, show_bolts,
+                        self.project.data["export_up_axis"])
                 exported += 1
-            except (OSError, ValueError, RuntimeError) as exc:
-                show_message(self, "Export failed", f"Could not export {os.path.basename(path)}:\n{exc}")
+            except (OSError, ValueError, RuntimeError, Image.DecompressionBombError) as exc:
+                show_message(self, "Export failed", f"Could not export {self.project.sign_name(path)}:\n{exc}")
                 return
 
-        show_message(self, "Export complete", f"Exported {exported} GLB model(s); skipped {skipped}.",
+        kind = "Modeldesk package(s)" if modeldesk else "GLB model(s)"
+        show_message(self, "Export complete", f"Exported {exported} {kind}; skipped {skipped}.",
                      destination)
 
     def select(self, path):
@@ -1573,11 +1692,11 @@ class ImagePanel(tk.Frame):
         for i, ((key, title, paths, empty_text), start, end) in enumerate(self._pages[self._page]):
             if i:
                 make_separator(self.scroll.inner).pack(fill="x")
-            group = ImageGroup(self.scroll.inner, title, paths[start:end], start, len(paths), self.loader,
+            group = ImageGroup(self.scroll.inner, title, paths[start:end], start, len(paths), self,
                                self._blank, self._width, key in self._collapsed,
                                lambda k=key: self._toggle(k), empty_text, self._selected, self.select,
                                self.project.edited_images, self._stage_icons, self.toggle_staged,
-                               self._stage_hover_icons, self.scroll.set_thumbnail)
+                               self._stage_hover_icons, self.scroll.set_thumbnail, self.project.sign_name)
             group.pack(fill="x")
             self._groups.append(group)
         self.scroll.canvas.yview_moveto(0)
@@ -1593,7 +1712,7 @@ class ImagePanel(tk.Frame):
         self.scroll.pack_forget()
         self.empty.place_forget()
 
-        if not (self.project.images or self.project.folders):
+        if not (self.project.images or self.project.folders or self.project.data["compositions"]):
             self._all_sections = []
             self._sections = []
             self._pages = [[]]
@@ -1606,6 +1725,9 @@ class ImagePanel(tk.Frame):
         self.scroll.pack(fill="both", expand=True)
 
         self._all_sections = []
+        if self.project.data["compositions"]:
+            self._all_sections.append(("compositions", "LAYERED SIGNS",
+                                       list(self.project.data["compositions"]), "(none)"))
         if self.project.images:
             self._all_sections.append(("", "IMAGES", list(self.project.images), "(none)"))
         for folder in self.project.folders:
@@ -1618,7 +1740,7 @@ class ImagePanel(tk.Frame):
         query = self._search_var.get().strip().casefold()
         self._sections = []
         for key, title, paths, empty_text in self._all_sections:
-            matches = [path for path in paths if query in os.path.basename(path).casefold()] if query else paths
+            matches = [path for path in paths if query in self.project.sign_name(path).casefold()] if query else paths
             if matches or not query:
                 self._sections.append((key, title, matches, empty_text))
         self._paginate()
@@ -1856,9 +1978,9 @@ class Open3DPreview(tk.Frame):
             self.request(self._image, self._outline)
 
     def request(self, image, outline, width_mm=None, height_mm=None, linked=None,
-                thickness=None, show_bolts=None):
+                thickness=None, show_bolts=None, preserve_camera=False):
         image_changed = image is not self._image
-        if image is not self._image:
+        if image is not self._image and not preserve_camera:
             self._reset_camera = True
         self._image = image
         self._outline = [list(point) for point in outline]
@@ -2050,9 +2172,524 @@ class Open3DPreview(tk.Frame):
         super().destroy()
 
 
+class CompositionCanvas(ImageCanvas):
+    """Keep artwork gestures separate from the existing outline editor."""
+
+    def __init__(self, parent, on_change, on_layer_select):
+        self.composition = None
+        self.sources = {}
+        self.selected_layer = None
+        self._layer_drag = None
+        self._on_layer_select = on_layer_select
+        self.before_layer_select = None
+        super().__init__(parent, on_change)
+        for key, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
+            self.bind(f"<{key}>", lambda event, x=dx, y=dy: self._nudge(event, x, y))
+
+    def load(self, path, outline=None):
+        self.composition = None
+        self.sources = {}
+        self.selected_layer = None
+        self._layer_drag = None
+        self._outline_edit = True
+        super().load(path, outline)
+
+    def load_composition(self, path, composition, outline):
+        self.sources = {}
+        self.selected_layer = None
+        self._layer_drag = None
+        token = self._prepare_load(path)
+        self.composition = composition
+        self._outline_edit = False
+        self._name = composition["name"]
+        threading.Thread(target=self._composition_worker,
+                         args=(copy.deepcopy(composition), outline, token), daemon=True).start()
+
+    def _composition_worker(self, composition, outline, token):
+        try:
+            sources = sign_composition.load_sources(composition)
+            if outline is None:
+                outline = sign_model.extract_outline(sources[composition["base"]])
+            rgba = sign_composition.render_composition(composition, outline, sources)
+            result = (flatten(rgba), rgba, outline, sources)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            result = exc
+        self._results.put((token, result))
+
+    def _accept_result(self, result):
+        if self.composition is None:
+            super()._accept_result(result)
+        else:
+            self._image, self._source, self._outline, self.sources = result
+
+    def recompose(self):
+        if not self.composition or not self.sources:
+            return
+        self._notify_change()
+        self._redraw()
+
+    def _notify_change(self):
+        if self.composition and self.sources:
+            self._source = sign_composition.render_composition(self.composition, self._outline, self.sources)
+            self._image = flatten(self._source)
+        super()._notify_change()
+
+    def select_layer(self, index):
+        if (index != self.selected_layer and self.before_layer_select
+                and not self.before_layer_select()):
+            return False
+        self.selected_layer = index
+        self._on_layer_select(index)
+        self._redraw()
+        return True
+
+    def _screen_corners(self, layer):
+        points = sign_composition.layer_corners(
+            layer, self.sources[layer["path"]].size, self._source.size)
+        return [((x - self._ox) * self._scale, (y - self._oy) * self._scale) for x, y in points]
+
+    def _redraw(self):
+        super()._redraw()
+        if (not self.composition or self._outline_edit or self._source is None
+                or self.selected_layer is None):
+            return
+        layer = self.composition["layers"][self.selected_layer]
+        if not layer["visible"]:
+            return
+        corners = self._screen_corners(layer)
+        coords = [value for point in corners for value in point]
+        self.create_line(*coords, *corners[0], fill="#66C2FF", width=2, dash=(5, 3))
+        for x, y in corners:
+            self.create_rectangle(x - 5, y - 5, x + 5, y + 5, fill=BG, outline="#66C2FF", width=2)
+
+    def _start_node_edit(self, event):
+        if not self.composition or self._outline_edit:
+            super()._start_node_edit(event)
+            return
+        if self._source is None:
+            return
+        if self.before_layer_select and not self.before_layer_select():
+            return
+        self.focus_set()
+        layers = self.composition["layers"]
+        if self.selected_layer is not None:
+            layer = layers[self.selected_layer]
+            if layer["visible"] and any(math.hypot(event.x - x, event.y - y) <= 10
+                                        for x, y in self._screen_corners(layer)):
+                cx = (layer["x"] * self._source.width - self._ox) * self._scale
+                cy = (layer["y"] * self._source.height - self._oy) * self._scale
+                self._layer_drag = ("resize", event.x, event.y, copy.copy(layer),
+                                    max(1, math.hypot(event.x - cx, event.y - cy)))
+                return
+        px, py = self._ox + event.x / self._scale, self._oy + event.y / self._scale
+        for index in reversed(range(len(layers))):
+            layer = layers[index]
+            if not layer["visible"] or layer["opacity"] == 0:
+                continue
+            image = self.sources[layer["path"]]
+            theta = math.radians(layer["angle"])
+            dx = px - layer["x"] * self._source.width
+            dy = py - layer["y"] * self._source.height
+            scale = layer["width"] * self._source.width / image.width
+            sx = (math.cos(theta) * dx + math.sin(theta) * dy) / scale + image.width / 2
+            sy = (-math.sin(theta) * dx + math.cos(theta) * dy) / scale + image.height / 2
+            if (0 <= sx < image.width and 0 <= sy < image.height
+                    and image.getpixel((int(sx), int(sy)))[3] > 24):
+                if not self.select_layer(index):
+                    return
+                self._layer_drag = ("move", event.x, event.y, copy.copy(layer), 0)
+                return
+        if self.select_layer(None):
+            self._start_pan(event)
+
+    def _drag_node_edit(self, event):
+        if not self.composition or self._outline_edit:
+            super()._drag_node_edit(event)
+            return
+        if self._layer_drag is None:
+            self._pan(event)
+            return
+        mode, x, y, original, radius = self._layer_drag
+        layer = self.composition["layers"][self.selected_layer]
+        if mode == "move":
+            layer["x"] = min(10, max(-10, original["x"] + (event.x - x) / self._scale / self._source.width))
+            layer["y"] = min(10, max(-10, original["y"] + (event.y - y) / self._scale / self._source.height))
+        else:
+            cx = (original["x"] * self._source.width - self._ox) * self._scale
+            cy = (original["y"] * self._source.height - self._oy) * self._scale
+            layer["width"] = min(10, max(0.001, original["width"] * math.hypot(event.x - cx, event.y - cy) / radius))
+        self.recompose()
+        self._on_layer_select(self.selected_layer)
+
+    def _end_left_drag(self, event):
+        self._layer_drag = None
+        super()._end_left_drag(event)
+
+    def _remove_node(self, event):
+        if self._outline_edit:
+            super()._remove_node(event)
+
+    def _nudge(self, event, dx, dy):
+        if (not self.composition or self._outline_edit or self.selected_layer is None
+                or self._source is None):
+            return
+        layer = self.composition["layers"][self.selected_layer]
+        step = 10 if event.state & 0x1 else 1
+        layer["x"] = min(10, max(-10, layer["x"] + dx * step / self._source.width))
+        layer["y"] = min(10, max(-10, layer["y"] + dy * step / self._source.height))
+        self.recompose()
+        self._on_layer_select(self.selected_layer)
+        return "break"
+
+
+class LibraryLayerDialog(Modal):
+    def __init__(self, parent, project):
+        super().__init__(parent, "Add images as layers", (700, 480))
+        paths = list(project.images)
+        for folder in project.folders:
+            paths.extend(list_folder_images(folder))
+        self._paths = list(dict.fromkeys(paths))
+        self._matches = []
+        self._photo = None
+        tk.Label(self, text="Choose artwork. Ctrl / Shift selects multiple images.", anchor="w").pack(
+            fill="x", padx=12, pady=10)
+        self._search = tk.StringVar(self)
+        entry = make_entry(self, textvariable=self._search)
+        entry.pack(fill="x", padx=12, ipady=5)
+        body = tk.Frame(self)
+        body.pack(fill="both", expand=True, padx=12, pady=10)
+        self._list = tk.Listbox(body, selectmode="extended", exportselection=False,
+                               bg=BG, fg=FG, selectbackground=FG, selectforeground=BG,
+                               relief="flat", highlightthickness=1, highlightbackground=FG)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=self._list.yview)
+        self._list.configure(yscrollcommand=scrollbar.set)
+        self._list.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="left", fill="y")
+        self._blank = tk.PhotoImage(master=self, width=180, height=180)
+        self._preview = tk.Label(body, width=180, image=self._blank,
+                                 compound="center", wraplength=180)
+        self._preview.pack(side="left", padx=12)
+        self._list.bind("<<ListboxSelect>>", self._show_preview)
+        self._list.bind("<Double-Button-1>", lambda event: self._add())
+        actions = tk.Frame(self)
+        actions.pack(fill="x", padx=12, pady=(0, 12))
+        make_button(actions, "CANCEL", self.cancel).pack(side="left")
+        make_button(actions, "ADD LAYERS", self._add).pack(side="right")
+        self._search.trace_add("write", self._filter)
+        self._filter()
+        entry.focus_set()
+
+    def _filter(self, *args):
+        query = self._search.get().casefold().strip()
+        self._matches = [path for path in self._paths if query in os.path.basename(path).casefold()]
+        self._list.delete(0, "end")
+        for path in self._matches:
+            self._list.insert("end", os.path.basename(path))
+
+    def _show_preview(self, event=None):
+        selected = self._list.curselection()
+        if not selected:
+            return
+        path = self._matches[selected[-1]]
+        try:
+            with Image.open(path) as source:
+                image = flatten(source)
+                image.thumbnail((180, 180))
+            self._photo = ImageTk.PhotoImage(image, master=self)
+            self._preview.configure(image=self._photo, text="")
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            self._preview.configure(image="", text=f"Cannot open image:\n{exc}")
+
+    def _add(self):
+        paths = [self._matches[index] for index in self._list.curselection()]
+        if paths:
+            self.result = paths
+            self.destroy()
+
+
+class LayerPanel(tk.Frame):
+    """Persistent inspector: topmost artwork first; background is never movable."""
+
+    def __init__(self, parent, editor):
+        super().__init__(parent, width=244)
+        self.editor = editor
+        self._updating = False
+        self._index = None
+        self._composition = None
+        self.pack_propagate(False)
+        self._scroll = ScrollFrame(self)
+        self._scroll.pack(fill="both", expand=True)
+        self._empty = tk.Frame(self._scroll.inner)
+        self._empty.pack(fill="both", expand=True, padx=10, pady=10)
+        tk.Label(self._empty, text="BUILD A LAYERED SIGN", anchor="w").pack(fill="x")
+        tk.Label(self._empty, text="1. Select a background image.\n2. Create a layered sign.\n"
+                 "3. Add symbols or other images.\n\nYour original images stay unchanged.",
+                 justify="left", wraplength=220, anchor="w").pack(fill="x", pady=12)
+        make_button(self._empty, "CREATE LAYERED SIGN", editor.create_composition).pack(fill="x")
+
+        self._body = tk.Frame(self._scroll.inner)
+        heading = tk.Frame(self._body)
+        heading.pack(fill="x", pady=(0, 8))
+        tk.Label(heading, text="LAYERED SIGN", anchor="w").pack(side="left")
+        make_button(heading, "COPY", editor.create_composition).pack(side="right")
+        self._sign_name_var = tk.StringVar(self)
+        self._name_entry = make_entry(self._body, textvariable=self._sign_name_var)
+        self._name_entry.pack(fill="x", ipady=4)
+        self._name_entry.bind("<Return>", self._rename)
+        self._name_entry.bind("<FocusOut>", self._rename)
+        self._mode = tk.StringVar(self, value="artwork")
+        modes = tk.Frame(self._body)
+        modes.pack(fill="x", pady=6)
+        self._mode_buttons = []
+        for title, value in (("ARTWORK", "artwork"), ("OUTLINE", "outline")):
+            button = tk.Radiobutton(modes, text=title, value=value, variable=self._mode,
+                                    command=self._set_mode, indicatoron=False, selectcolor=FG,
+                                    bg=BG, fg=FG, activebackground=FG, activeforeground=BG)
+            button.pack(side="left", fill="x", expand=True)
+            self._mode_buttons.append(button)
+        self._hint = tk.Label(self._body, justify="left", wraplength=198, anchor="w")
+        self._hint.pack(fill="x", pady=(2, 8))
+        tk.Label(self._body, text="LAYERS  (TOP = FRONT)", anchor="w").pack(fill="x")
+        self._list = tk.Listbox(self._body, height=4, exportselection=False,
+                               bg=BG, fg=FG, selectbackground=FG, selectforeground=BG,
+                               relief="flat", highlightthickness=1, highlightbackground=FG)
+        self._list.pack(fill="x", pady=4)
+        self._list.bind("<<ListboxSelect>>", self._selected)
+        self._background = tk.Label(self._body, anchor="w", wraplength=198, justify="left")
+        self._background.pack(fill="x", pady=(0, 6))
+        additions = tk.Frame(self._body)
+        additions.pack(fill="x", pady=2)
+        for title, command in (("+ LIBRARY", self._add_library), ("+ FILES", self._add_files)):
+            make_button(additions, title, command).pack(side="left", fill="x", expand=True)
+        row = tk.Frame(self._body)
+        row.pack(fill="x", pady=6)
+        for title, command in (("UP", lambda: self._reorder(1)),
+                               ("DOWN", lambda: self._reorder(-1)), ("CENTER", self._center),
+                               ("REMOVE", self._remove)):
+            button = tk.Button(row, text=title, command=command, bg=BG, fg=FG,
+                               activebackground=FG, activeforeground=BG, relief="flat",
+                               highlightthickness=1, highlightbackground=FG)
+            button.pack(side="left", fill="x", expand=True)
+        self._fields = {}
+        self._field_values = {}
+        form = tk.Frame(self._body)
+        form.pack(fill="x")
+        for field_index, (key, title) in enumerate(
+                (("x", "X %"), ("y", "Y %"), ("width", "SIZE %"),
+                 ("angle", "DEG"), ("opacity", "OPACITY %"))):
+            row_index, column = divmod(field_index, 2)
+            column *= 2
+            tk.Label(form, text=title, anchor="w").grid(row=row_index, column=column, sticky="w", pady=3)
+            variable = tk.StringVar(self)
+            entry = make_entry(form, textvariable=variable, width=6)
+            entry.grid(row=row_index, column=column + 1, sticky="ew", padx=(3, 5), pady=3)
+            entry.bind("<Return>", self._commit)
+            entry.bind("<FocusOut>", self._commit)
+            self._fields[key] = (variable, entry)
+        form.columnconfigure(1, weight=1)
+        form.columnconfigure(3, weight=1)
+        self._visible = tk.BooleanVar(self, value=True)
+        self._visible_button = tk.Checkbutton(form, text="SHOW", variable=self._visible,
+                                              command=self._visibility, bg=BG, fg=FG, selectcolor=BG)
+        self._visible_button.grid(row=2, column=2, columnspan=2, sticky="w")
+        tk.Label(self._body, text="X / Y: center on background\nSIZE: % of background width\nDEG: clockwise rotation",
+                 anchor="w", justify="left", wraplength=198).pack(fill="x", pady=(4, 0))
+        self.refresh()
+
+    @property
+    def canvas(self):
+        return self.editor.canvas_view
+
+    def refresh(self):
+        self._composition = self.editor.project.composition_for(self.editor._active_path) if self.editor._active_path else None
+        self._index = None
+        self._empty.pack_forget()
+        self._body.pack_forget()
+        if self._composition is None:
+            self._empty.pack(fill="both", expand=True, padx=10, pady=10)
+            return
+        self._body.pack(fill="x", padx=10, pady=10)
+        self._sign_name_var.set(self._composition["name"])
+        self._mode.set("artwork")
+        self._set_mode()
+        self._background.configure(text=f"LOCKED BASE: {shorten(os.path.basename(self._composition['base']), 22)}")
+        self._refresh_list()
+        self.select(None)
+
+    def _set_mode(self):
+        outline = self._mode.get() == "outline"
+        self.canvas._outline_edit = outline
+        self.canvas._layer_drag = None
+        self.canvas._drag_node = None
+        for button in self._mode_buttons:
+            button.configure(fg=BG if button.cget("value") == self._mode.get() else FG)
+        self._hint.configure(text=("Drag nodes; click edges to add.\nRight-click a node to remove.\n"
+                                   "Wheel zooms; middle-drag pans."
+                                   if outline else "Drag artwork; corners resize.\n"
+                                   "Arrows nudge; Shift = 10 px.\nWheel zooms; middle-drag pans."))
+        self.canvas._redraw()
+
+    def _refresh_list(self):
+        self._updating = True
+        self._list.delete(0, "end")
+        for layer in reversed(self._composition["layers"]):
+            prefix = "" if layer["visible"] else "[HIDDEN] "
+            self._list.insert("end", prefix + os.path.basename(layer["path"]))
+        if self._index is not None:
+            row = len(self._composition["layers"]) - 1 - self._index
+            self._list.selection_set(row)
+            self._list.see(row)
+        self._updating = False
+
+    def _selected(self, event=None):
+        if self._updating:
+            return
+        rows = self._list.curselection()
+        index = len(self._composition["layers"]) - 1 - rows[0] if rows else None
+        if not self.canvas.select_layer(index):
+            self.select(self.canvas.selected_layer)
+
+    def select(self, index):
+        self._index = index
+        self._updating = True
+        self._list.selection_clear(0, "end")
+        if index is not None:
+            row = len(self._composition["layers"]) - 1 - index
+            self._list.selection_set(row)
+            self._list.see(row)
+        layer = self._composition["layers"][index] if self._composition and index is not None else None
+        for key, (variable, entry) in self._fields.items():
+            entry.configure(state="normal" if layer else "disabled")
+            value = layer[key] * (1 if key == "angle" else 100) if layer else None
+            variable.set(f"{value:.4f}".rstrip("0").rstrip(".") if value is not None else "")
+            self._field_values[key] = variable.get()
+        self._visible.set(layer["visible"] if layer else True)
+        self._visible_button.configure(state="normal" if layer else "disabled")
+        self._updating = False
+
+    def _rename(self, event=None):
+        if not self._composition:
+            return True
+        name = self._sign_name_var.get().strip()
+        if not name or len(name) > 80:
+            self._sign_name_var.set(self._composition["name"])
+            show_message(self, "Invalid name", "Use a sign name between 1 and 80 characters.")
+            return False
+        elif name != self._composition["name"]:
+            self._composition["name"] = name
+            self.canvas._name = name
+            self.canvas._redraw()
+            self.editor._mark_unsaved()
+            self.editor.image_panel.refresh()
+        return True
+
+    def _commit(self, event=None):
+        if self._updating or self._index is None:
+            return True
+        layer = self._composition["layers"][self._index]
+        updated = copy.copy(layer)
+        try:
+            for key, (variable, _) in self._fields.items():
+                if variable.get() != self._field_values[key]:
+                    updated[key] = float(variable.get()) / (1 if key == "angle" else 100)
+            sign_composition.validate_layer(updated)
+        except ValueError as exc:
+            self.select(self._index)
+            show_message(self, "Invalid layer transform", str(exc))
+            return False
+        if layer != updated:
+            layer.update(updated)
+            self.canvas.recompose()
+        self.select(self._index)
+        return True
+
+    def commit_pending(self):
+        return self._commit() and self._rename()
+
+    def _visibility(self):
+        if self._index is not None:
+            visible = self._visible.get()
+            if not self._commit():
+                return
+            self._composition["layers"][self._index]["visible"] = visible
+            self._visible.set(visible)
+            self._refresh_list()
+            self.canvas.recompose()
+
+    def _center(self):
+        if self._index is not None and self._commit():
+            outline = self.canvas._outline
+            layer = self._composition["layers"][self._index]
+            layer["x"] = (min(p[0] for p in outline) + max(p[0] for p in outline)) / 2
+            layer["y"] = (min(p[1] for p in outline) + max(p[1] for p in outline)) / 2
+            self.canvas.recompose()
+            self.select(self._index)
+
+    def _reorder(self, step):
+        if self._index is None or not self._commit():
+            return
+        layers = self._composition["layers"]
+        target = self._index + step
+        if 0 <= target < len(layers):
+            layers[self._index], layers[target] = layers[target], layers[self._index]
+            self._index = target
+            self.canvas.selected_layer = target
+            self._refresh_list()
+            self.canvas.recompose()
+
+    def _remove(self):
+        if self._index is not None:
+            del self._composition["layers"][self._index]
+            self.canvas.selected_layer = None
+            self._index = None
+            self._refresh_list()
+            self.select(None)
+            self.canvas.recompose()
+
+    def _add_library(self):
+        if self._composition and self.canvas.sources:
+            paths = LibraryLayerDialog(self, self.editor.project).show()
+            if paths:
+                self.add_layers(paths)
+
+    def _add_files(self):
+        if self._composition and self.canvas.sources:
+            patterns = " ".join(f"*{ext}" for ext in IMAGE_EXTS)
+            paths = filedialog.askopenfilenames(parent=self, title="Add artwork layers",
+                                               filetypes=[("Images", patterns), ("All files", "*.*")])
+            if paths:
+                self.add_layers(paths)
+
+    def add_layers(self, paths):
+        if not self.commit_pending():
+            return
+        sources = {}
+        layers = []
+        try:
+            for path in paths:
+                path = os.path.abspath(path)
+                with Image.open(path) as source:
+                    image = source.convert("RGBA")
+                sources[path] = image
+                layers.append(sign_composition.new_layer(path, image.size, self.canvas._source.size,
+                                                          self.canvas._outline))
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            show_message(self, "Cannot add layers", str(exc))
+            return
+        self.canvas.sources.update(sources)
+        self._composition["layers"].extend(layers)
+        self._index = len(self._composition["layers"]) - 1
+        self.canvas.selected_layer = self._index
+        self._mode.set("artwork")
+        self._set_mode()
+        self._refresh_list()
+        self.select(self._index)
+        self.canvas.recompose()
+
+
 class SignEditor(tk.Frame):
     SIGN_DATA_KEYS = ("shapes", "dimensions", "sign_settings",
-                      "edited_images", "export_excluded", "export_up_axis")
+                      "edited_images", "export_excluded", "export_up_axis", "compositions")
 
     def __init__(self, parent, app, project):
         super().__init__(parent)
@@ -2078,18 +2715,49 @@ class SignEditor(tk.Frame):
 
         modelling = tk.PanedWindow(paned, orient="vertical", bg=FG, bd=0, sashwidth=3,
                                    sashrelief="flat", showhandle=False)
-        self.canvas_view = ImageCanvas(modelling, self._shape_changed)
+        workspace = tk.PanedWindow(modelling, orient="horizontal", bg=FG, bd=0, sashwidth=1)
+        self.canvas_view = CompositionCanvas(workspace, self._shape_changed,
+                                              lambda index: self.layer_panel.select(index))
+        workspace.add(self.canvas_view, minsize=160, stretch="always")
+        self.layer_panel = LayerPanel(workspace, self)
+        self.canvas_view.before_layer_select = self.layer_panel._commit
+        workspace.add(self.layer_panel, minsize=244, width=244, stretch="never")
         self.model_preview = Open3DPreview(modelling, project.thickness, self._thickness_changed,
                                            self._dimensions_changed, project.show_bolts,
                                            self._bolts_changed)
-        modelling.add(self.canvas_view, minsize=120, height=480, stretch="always")
-        modelling.add(self.model_preview, minsize=80, stretch="always")
+        modelling.add(workspace, minsize=240, height=520, stretch="always")
+        modelling.add(self.model_preview, minsize=160, stretch="always")
 
         self.image_panel = ImagePanel(paned, project, self.loader, self._load_image,
                           self._resolve_unsaved, self._mark_unsaved, self.save_sign,
-                          self._save_preview_options)
-        paned.add(self.image_panel, minsize=260, width=480, stretch="always")
-        paned.add(modelling, minsize=260, stretch="always")
+                          self._save_preview_options, self.layer_panel.commit_pending)
+        paned.add(self.image_panel, minsize=260, width=400, stretch="never")
+        paned.add(modelling, minsize=420, stretch="always")
+
+    def create_composition(self):
+        if self._active_path is None:
+            show_message(self, "Choose a background", "Select an image in the library first.")
+            return
+        if not self._resolve_unsaved():
+            return
+        original = self.project.composition_for(self._active_path)
+        default = (original["name"] + " copy" if original else
+                   os.path.splitext(os.path.basename(self._active_path))[0] + " layered")
+        name = PromptDialog(self, "Create layered sign", "Sign name:", default[:80]).show()
+        if name is None:
+            return
+        if not name.strip() or len(name.strip()) > 80:
+            show_message(self, "Invalid name", "Use a sign name between 1 and 80 characters.")
+            return
+        try:
+            path = self.project.create_composition(self._active_path, name.strip())
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            show_message(self, "Cannot create layered sign", str(exc))
+            return
+        self.image_panel._search_var.set("")
+        self.image_panel.refresh()
+        self.image_panel.select(path)
+        self._mark_unsaved()
 
     def _load_image(self, path):
         path = os.path.abspath(path)
@@ -2097,7 +2765,8 @@ class SignEditor(tk.Frame):
             return True
         if not self._resolve_unsaved(reload_current=False):
             return False
-        if self._active_path is not None and path not in self.project.edited_images:
+        if (self._active_path is not None and path not in self.project.edited_images
+                and not self.project.composition_for(path)):
             dimensions = self.project.data["dimensions"].get(self._active_path)
             if dimensions is not None:
                 self.project.data["dimensions"][path] = copy.deepcopy(dimensions)
@@ -2106,17 +2775,28 @@ class SignEditor(tk.Frame):
             self.project.set_show_bolts(path, show_bolts)
         self._active_path = path
         self._loading_image = True
-        self.canvas_view.load(path, self.project.shape_for(path))
+        composition = self.project.composition_for(path)
+        if composition:
+            self.canvas_view.load_composition(path, composition, self.project.shape_for(path))
+        else:
+            self.canvas_view.load(path, self.project.shape_for(path))
+        if hasattr(self, "layer_panel"):
+            self.layer_panel.refresh()
         return True
 
     def _shape_changed(self, path, image, outline):
         self.project.set_shape(path, outline)
         width_mm, height_mm, linked = self.project.dimensions_for(path, outline, image.size)
         thickness, show_bolts = self.project.settings_for(path)
-        self.model_preview.request(image, outline, width_mm, height_mm, linked,
-                                   thickness, show_bolts)
+        if self.project.composition_for(path):
+            self.model_preview.request(image, outline, width_mm, height_mm, linked,
+                                       thickness, show_bolts, preserve_camera=not self._loading_image)
+        else:
+            self.model_preview.request(image, outline, width_mm, height_mm, linked,
+                                       thickness, show_bolts)
         if self._loading_image:
             self._loading_image = False
+            self.layer_panel.refresh()
         else:
             self._mark_unsaved()
 
@@ -2146,6 +2826,8 @@ class SignEditor(tk.Frame):
         self._save_status.configure(text="UNSAVED")
 
     def save_sign(self):
+        if hasattr(self, "layer_panel") and not self.layer_panel.commit_pending():
+            return False
         try:
             self.project.save()
         except OSError as exc:
@@ -2154,6 +2836,8 @@ class SignEditor(tk.Frame):
         self._saved_sign_state = self._capture_sign_state()
         self._dirty = False
         self._save_status.configure(text="SAVED")
+        if hasattr(self, "image_panel"):
+            self.image_panel.refresh()
         return True
 
     def _save_preview_options(self, path):
@@ -2168,13 +2852,19 @@ class SignEditor(tk.Frame):
         return True
 
     def _restore_saved_sign_state(self):
+        active_composition = self.project.composition_for(self._active_path) if self._active_path else None
         for key, value in self._saved_sign_state.items():
             self.project.data[key] = copy.deepcopy(value)
         self._dirty = False
         self._save_status.configure(text="SAVED")
-        self.image_panel.refresh_edited_state()
+        if active_composition and not self.project.composition_for(self._active_path):
+            self._active_path = active_composition["base"]
+        self.image_panel.refresh()
+        self.layer_panel.refresh()
 
     def _resolve_unsaved(self, reload_current=True):
+        if not self.layer_panel.commit_pending():
+            return False
         if not self._dirty:
             return True
         choice = UnsavedChangesDialog(self).show()
@@ -2185,7 +2875,12 @@ class SignEditor(tk.Frame):
         self._restore_saved_sign_state()
         if reload_current and self._active_path:
             self._loading_image = True
-            self.canvas_view.load(self._active_path, self.project.shape_for(self._active_path))
+            composition = self.project.composition_for(self._active_path)
+            if composition:
+                self.canvas_view.load_composition(self._active_path, composition,
+                                                   self.project.shape_for(self._active_path))
+            else:
+                self.canvas_view.load(self._active_path, self.project.shape_for(self._active_path))
         return True
 
     def return_to_projects(self):
