@@ -10,6 +10,7 @@ import threading
 import time
 import tkinter as tk
 import uuid
+from collections import deque
 from io import BytesIO
 from tkinter import filedialog, ttk
 from tkinter import font as tkfont
@@ -35,12 +36,16 @@ STAGING_PREVIEW_SIZE = 32
 SCROLL_FADE_HEIGHT = 10
 PREVIEW_CELL_WIDTH = PREVIEW_SIZE + 2 * CELL_PAD + 4
 IMAGES_PER_PAGE = 100
+GALLERY_BATCH_SIZE = 12
+GALLERY_CLEANUP_BUDGET_S = 0.008
+SEARCH_DELAY_MS = 120
 MAX_ZOOM = 32.0
 PAN_MARGIN = 120  # screen pixels the view may extend past the image edges
 ZOOM_STEP = 1.2
 WHEEL_PAN = 80
 ORBIT_SENSITIVITY = 1.4
 WHEEL_ZOOM_SENSITIVITY = 4.0
+MODEL_PREVIEW_SIZE = 960
 THUMB_WORKERS = 3
 DEFAULT_SIGN_THICKNESS = 10.0
 MIN_SIGN_THICKNESS = 0.1
@@ -49,7 +54,6 @@ DEFAULT_SIGN_WIDTH = 450.0
 MIN_SIGN_DIMENSION = 1.0
 MAX_SIGN_DIMENSION = 100000.0
 LEGACY_THICKNESS_DEFAULT = 0.04
-_O3D_GUI_INITIALIZED = False
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff")
 PIL_FORMAT_EXTS = {"JPEG": ".jpg", "PNG": ".png", "GIF": ".gif", "BMP": ".bmp", "WEBP": ".webp", "TIFF": ".tif"}
 PROJECTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "projects")
@@ -77,6 +81,19 @@ def list_folder_images(folder):
         return []
     paths = (os.path.join(folder, n) for n in names if n.lower().endswith(IMAGE_EXTS))
     return [p for p in paths if os.path.isfile(p)]
+
+
+def load_control_icon(name, size, strokes):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons", name + "-icon.png")
+    try:
+        with Image.open(path) as source:
+            return source.convert("RGBA")
+    except FileNotFoundError:
+        icon = Image.new("RGBA", (size, size))
+        draw = ImageDraw.Draw(icon)
+        for stroke in strokes:
+            draw.line(stroke, fill=FG, width=2)
+        return icon
 
 
 def setup_theme(root):
@@ -417,8 +434,11 @@ class ScrollFrame(tk.Frame):
     def destroy(self):
         if self._fade_after_id is not None:
             self.after_cancel(self._fade_after_id)
-        self._thumbnails.clear()
+        self.clear_thumbnails()
         super().destroy()
+
+    def clear_thumbnails(self):
+        self._thumbnails.clear()
 
     def set_thumbnail(self, label, photo):
         label.configure(image=photo)
@@ -427,7 +447,7 @@ class ScrollFrame(tk.Frame):
             if label not in self._thumbnails:
                 label.bind("<Map>", lambda event: self._schedule_fade(), add="+")
                 label.bind("<Configure>", lambda event: self._schedule_fade(), add="+")
-            self._thumbnails[label] = (photo, ImageTk.getimage(photo).convert("RGB"), None)
+            self._thumbnails[label] = (photo, None, None)
             self._schedule_fade()
 
     def _schedule_fade(self):
@@ -437,21 +457,26 @@ class ScrollFrame(tk.Frame):
     def _update_fades(self):
         self._fade_after_id = None
         height = self.canvas.winfo_height()
+        viewport_y = self.canvas.winfo_rooty()
+        edge = SCROLL_FADE_HEIGHT - 1
         for label, (photo, image, previous) in list(self._thumbnails.items()):
             if not label.winfo_exists():
                 del self._thumbnails[label]
                 continue
-            top = (label.winfo_rooty() - self.canvas.winfo_rooty()
-                   + (label.winfo_height() - image.height) // 2)
-            positions = top + np.arange(image.height)
-            opacity = np.clip(np.minimum(positions, height - 1 - positions)
-                              / (SCROLL_FADE_HEIGHT - 1), 0, 1)
-            signature = tuple(opacity)
+            image_height = photo.height()
+            top = label.winfo_rooty() - viewport_y + (label.winfo_height() - image_height) // 2
+            bottom = top + image_height
+            intersects_edge = bottom > 0 and top < height and (top < edge or bottom > height - edge)
+            signature = (top, height) if intersects_edge else None
             if signature == previous:
                 continue
-            if np.all(opacity == 1):
+            if signature is None:
                 label._photo = photo
             else:
+                if image is None:
+                    image = ImageTk.getimage(photo).convert("RGB")
+                positions = top + np.arange(image_height)
+                opacity = np.clip(np.minimum(positions, height - 1 - positions) / edge, 0, 1)
                 pixels = np.asarray(image) * opacity[:, None, None]
                 label._photo = ImageTk.PhotoImage(
                     Image.fromarray(np.rint(pixels).astype(np.uint8)), master=label)
@@ -581,14 +606,14 @@ class ThumbnailLoader:
 
     def __init__(self, widget, size):
         self._widget = widget
-        self._size = size
         self._requests = queue.Queue()
         self._results = queue.Queue()
         self._cache = {}
         self._callbacks = {}
         self._closed = False
         for _ in range(THUMB_WORKERS):
-            threading.Thread(target=self._work, daemon=True).start()
+            threading.Thread(target=self._work, args=(self._requests, self._results, size),
+                             daemon=True).start()
         self._poll_id = self._widget.after(50, self._poll)
         self._widget.bind("<Destroy>", self._on_destroy, add="+")
 
@@ -633,10 +658,11 @@ class ThumbnailLoader:
         except queue.Empty:
             pass
 
-    def _work(self):
-        size = (self._size, self._size)
+    @staticmethod
+    def _work(requests, results, size):
+        size = (size, size)
         while True:
-            key = self._requests.get()
+            key = requests.get()
             if key is None:
                 return
             try:
@@ -652,7 +678,7 @@ class ThumbnailLoader:
                         thumb = flatten(img)
             except (OSError, ValueError, Image.DecompressionBombError):
                 thumb = None
-            self._results.put((key, thumb))
+            results.put((key, thumb))
 
     def _poll(self):
         self._poll_id = None
@@ -1033,6 +1059,10 @@ class ImageGroup(tk.Frame):
         self._thumbs = {}
         self._cells = []
         self._columns = 0
+        self._paths = paths
+        self._selected = selected
+        self._build_after_id = None
+        self._retired = False
 
         mark = "[+]" if collapsed else "[-]"
         count = str(total) if len(paths) in (0, total) else f"{offset + 1}-{offset + len(paths)} OF {total}"
@@ -1044,14 +1074,45 @@ class ImageGroup(tk.Frame):
 
         self.body = tk.Frame(self)
         self.body.pack(fill="x", padx=6, pady=(0, 6))
-        if paths:
-            self._cells = [self._make_cell(p) for p in paths]
-        else:
+        if not paths:
             self._cells = [tk.Label(self.body, text=empty_text)]
-        self.set_selected(selected)
         self.layout(width)
+        if paths:
+            self._build_batch()
+
+    def _build_batch(self):
+        self._build_after_id = None
+        start = len(self._cells)
+        for i in range(start, min(start + GALLERY_BATCH_SIZE, len(self._paths))):
+            self._cells.append(self._make_cell(self._paths[i]))
+            self._grid(i)
+        if len(self._cells) < len(self._paths):
+            self._build_after_id = self.after(1, self._build_batch)
+
+    def _cancel_build(self):
+        if self._build_after_id is not None:
+            self.after_cancel(self._build_after_id)
+            self._build_after_id = None
+
+    def retire(self):
+        self._cancel_build()
+        self._retired = True
+        self.pack_forget()
+
+    def dispose_until(self, deadline):
+        while self._cells and time.perf_counter() < deadline:
+            self._cells.pop().destroy()
+        if not self._cells:
+            self.destroy()
+            return True
+        return False
+
+    def destroy(self):
+        self._cancel_build()
+        super().destroy()
 
     def set_selected(self, selected):
+        self._selected = selected
         for path, label in self._names.items():
             label.configure(fg=BG if path == selected else FG, bg=FG if path == selected else BG)
 
@@ -1098,7 +1159,9 @@ class ImageGroup(tk.Frame):
                  bd=0, highlightthickness=2,
                  highlightbackground=FG if path in self._edited_paths else BG)
         thumb.pack()
-        name = tk.Label(cell, text=shorten(self._name_for(path), 9))
+        selected = path == self._selected
+        name = tk.Label(cell, text=shorten(self._name_for(path), 9),
+                        fg=BG if selected else FG, bg=FG if selected else BG)
         name.pack(pady=(2, 0), fill="x")
         self._names[path] = name
         self._thumbs[path] = thumb
@@ -1119,7 +1182,7 @@ class ImageGroup(tk.Frame):
             widget.bind("<Button-1>", lambda e: self._on_select(path))
 
         def set_thumb(photo):
-            if not thumb.winfo_exists():
+            if self._retired or not thumb.winfo_exists():
                 return
             if photo is None:
                 thumb.configure(text="ERR")
@@ -1137,8 +1200,6 @@ class ImageGroup(tk.Frame):
 
     def layout(self, width):
         self._width = width
-        if not self._cells:
-            return
         columns = max(1, (width - 12) // PREVIEW_CELL_WIDTH)
         if columns == self._columns:
             return
@@ -1311,7 +1372,12 @@ class ImagePanel(tk.Frame):
         self._selected = None
         self._collapsed = set()
         self._groups = []
+        self._retired_groups = deque()
+        self._cleanup_after_id = None
         self._all_sections = []
+        self._search_names = {}
+        self._search_after_id = None
+        self._applied_query = None
         self._sections = []
         self._pages = [[]]
         self._page = 0
@@ -1320,10 +1386,10 @@ class ImagePanel(tk.Frame):
         self._staging_blank = tk.PhotoImage(master=self, width=STAGING_PREVIEW_SIZE, height=STAGING_PREVIEW_SIZE)
         self._stage_icons = []
         self._stage_hover_icons = []
-        for icon_name in ("add-icon.png", "remove-icon.png"):
-            icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons", icon_name)
-            with Image.open(icon_path) as source:
-                icon = source.convert("RGBA")
+        minus = ((4, 9), (13, 9))
+        plus = ((9, 4), (9, 13))
+        for name, strokes in (("add", (minus, plus)), ("remove", (minus,))):
+            icon = load_control_icon(name, 18, strokes)
             inverted = ImageOps.invert(icon.convert("RGB")).convert("RGBA")
             inverted.putalpha(icon.getchannel("A"))
             self._stage_icons.append(ImageTk.PhotoImage(icon, master=self))
@@ -1343,8 +1409,8 @@ class ImagePanel(tk.Frame):
         self._search_var = tk.StringVar(self)
         self.search_entry = make_entry(row, textvariable=self._search_var)
         self.search_entry.pack(side="left", fill="x", expand=True, ipady=3)
-        self.search_entry.bind("<Escape>", lambda e: self._search_var.set(""))
-        make_button(row, "CLEAR", lambda: self._search_var.set("")).pack(side="left", padx=(6, 0))
+        self.search_entry.bind("<Escape>", lambda e: self._clear_search())
+        make_button(row, "CLEAR", self._clear_search).pack(side="left", padx=(6, 0))
         make_separator(self.toolbar, visible=False).pack(fill="x")
 
         self.empty = tk.Frame(self)
@@ -1394,8 +1460,15 @@ class ImagePanel(tk.Frame):
         self._edited_paths = []
 
         self.scroll = ScrollFrame(self, on_width=self._on_width, fade_images=True)
-        self._search_var.trace_add("write", self._apply_search)
+        self._search_trace = self._search_var.trace_add("write", self._schedule_search)
         self.refresh()
+
+    def destroy(self):
+        self._cancel_search()
+        if self._cleanup_after_id is not None:
+            self.after_cancel(self._cleanup_after_id)
+        self._search_var.trace_remove("write", self._search_trace)
+        super().destroy()
 
     def _on_width(self, width):
         self._width = width
@@ -1515,8 +1588,10 @@ class ImagePanel(tk.Frame):
             self._on_stage_change()
 
     def _open_staged(self, path):
-        if self._search_var.get() and not any(path in section[2] for section in self._sections):
-            self._search_var.set("")
+        if self._search_after_id is not None:
+            self._apply_search()
+        if self._applied_query and not any(path in section[2] for section in self._sections):
+            self._clear_search()
         for page, chunks in enumerate(self._pages):
             if any(path in section[2][start:end] for section, start, end in chunks):
                 self._go_to(page)
@@ -1682,11 +1757,30 @@ class ImagePanel(tk.Frame):
         self._page = page
         self._render_page()
 
-    def _render_page(self):
-        self.loader.cancel_pending()
-        for child in self.scroll.inner.winfo_children():
-            child.destroy()
+    def _clear_gallery(self):
+        for child in self.scroll.inner.pack_slaves():
+            if isinstance(child, ImageGroup):
+                child.retire()
+                self._retired_groups.append(child)
+            else:
+                child.destroy()
+        self.scroll.clear_thumbnails()
         self._groups = []
+        if self._retired_groups and self._cleanup_after_id is None:
+            self._cleanup_after_id = self.after(1, self._clean_gallery)
+
+    def _clean_gallery(self):
+        self._cleanup_after_id = None
+        deadline = time.perf_counter() + GALLERY_CLEANUP_BUDGET_S
+        while self._retired_groups and time.perf_counter() < deadline:
+            if not self._retired_groups[0].dispose_until(deadline):
+                break
+            self._retired_groups.popleft()
+        if self._retired_groups:
+            self._cleanup_after_id = self.after(1, self._clean_gallery)
+
+    def _render_page(self):
+        self._clear_gallery()
         if not self._sections:
             tk.Label(self.scroll.inner, text="NO MATCHING IMAGES").pack(padx=8, pady=16)
         for i, ((key, title, paths, empty_text), start, end) in enumerate(self._pages[self._page]):
@@ -1701,19 +1795,19 @@ class ImagePanel(tk.Frame):
             self._groups.append(group)
         self.scroll.canvas.yview_moveto(0)
         self.page_label.configure(text=f"PAGE {self._page + 1} / {len(self._pages)}")
-        self.refresh_edited_state()
 
     def refresh(self):
-        for child in self.scroll.inner.winfo_children():
-            child.destroy()
-        self._groups = []
         self.toolbar.pack_forget()
         self.footer.pack_forget()
         self.scroll.pack_forget()
         self.empty.place_forget()
 
+        self._cancel_search()
+        self._applied_query = None
+        self._all_sections = []
+        self._search_names = {}
         if not (self.project.images or self.project.folders or self.project.data["compositions"]):
-            self._all_sections = []
+            self._clear_gallery()
             self._sections = []
             self._pages = [[]]
             self._page = 0
@@ -1724,7 +1818,6 @@ class ImagePanel(tk.Frame):
         self.footer.pack(side="bottom", fill="x")
         self.scroll.pack(fill="both", expand=True)
 
-        self._all_sections = []
         if self.project.data["compositions"]:
             self._all_sections.append(("compositions", "LAYERED SIGNS",
                                        list(self.project.data["compositions"]), "(none)"))
@@ -1733,14 +1826,33 @@ class ImagePanel(tk.Frame):
         for folder in self.project.folders:
             self._all_sections.append((folder, f"FOLDER {shorten_left(folder, 60)}", list_folder_images(folder),
                                    "(folder is empty or missing)"))
+        self._search_names = {path: self.project.sign_name(path).casefold()
+                              for _, _, paths, _ in self._all_sections for path in paths}
         self._apply_search(reset_page=False)
+        self.refresh_edited_state()
 
-    def _apply_search(self, *args, reset_page=True):
-        """Filter cached image collections by filename before paginating."""
+    def _cancel_search(self):
+        if self._search_after_id is not None:
+            self.after_cancel(self._search_after_id)
+            self._search_after_id = None
+
+    def _schedule_search(self, *args):
+        self._cancel_search()
+        self._search_after_id = self.after(SEARCH_DELAY_MS, self._apply_search)
+
+    def _clear_search(self):
+        self._search_var.set("")
+        self._apply_search()
+
+    def _apply_search(self, *, reset_page=True):
+        self._cancel_search()
         query = self._search_var.get().strip().casefold()
+        if not self._all_sections or query == self._applied_query:
+            return
+        self._applied_query = query
         self._sections = []
         for key, title, paths, empty_text in self._all_sections:
-            matches = [path for path in paths if query in self.project.sign_name(path).casefold()] if query else paths
+            matches = [path for path in paths if query in self._search_names[path]] if query else paths
             if matches or not query:
                 self._sections.append((key, title, matches, empty_text))
         self._paginate()
@@ -1797,10 +1909,11 @@ class Open3DPreview(tk.Frame):
         self._width_entry.bind("<Return>", lambda e: self._commit_dimension("width"))
         self._width_entry.bind("<FocusOut>", lambda e: self._commit_dimension("width"))
         self._link_icons = []
-        for icon_name in ("unlink-icon.png", "link-icon.png"):
-            icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons", icon_name)
-            with Image.open(icon_path) as source:
-                icon = source.convert("RGBA")
+        left = ((11, 8), (6, 8), (4, 10), (4, 14), (6, 16), (11, 16))
+        right = ((13, 8), (18, 8), (20, 10), (20, 14), (18, 16), (13, 16))
+        connector = ((8, 12), (16, 12))
+        for name, strokes in (("unlink", (left, right)), ("link", (left, right, connector))):
+            icon = load_control_icon(name, 24, strokes)
             icon = Image.alpha_composite(Image.new("RGBA", icon.size, BG), icon)
             self._link_icons.append(ImageTk.PhotoImage(icon, master=self))
         self._link_tooltip = None
@@ -1834,7 +1947,7 @@ class Open3DPreview(tk.Frame):
                    highlightthickness=0).grid(row=1, column=4, padx=(10, 0))
         self._canvas = tk.Canvas(self, bg=BG, bd=0, highlightthickness=0)
         self._canvas.pack(fill="both", expand=True)
-        self._canvas.bind("<Configure>", lambda e: self._show_frame())
+        self._canvas.bind("<Configure>", self._resize_preview)
         self._image = None
         self._outline = None
         self._frame = None
@@ -1843,9 +1956,7 @@ class Open3DPreview(tk.Frame):
         self._camera_after_id = None
         self._error = None
         self._o3d = None
-        self._app = None
-        self._window = None
-        self._widget = None
+        self._renderer = None
         self._scene = None
         self._reset_camera = True
         self._drag_origin = None
@@ -1854,7 +1965,6 @@ class Open3DPreview(tk.Frame):
         self._camera_distance = 1500.0 / sign_model.MM_PER_3D_UNIT
         self._max_camera_distance = 50000.0 / sign_model.MM_PER_3D_UNIT
         self._canvas.create_text(20, 20, anchor="nw", fill=FG, font=FONT, text="SELECT AN IMAGE TO PREVIEW")
-        self.after(100, self._initialize)
         self._canvas.bind("<ButtonPress-1>", self._start_orbit)
         self._canvas.bind("<B1-Motion>", self._orbit)
         self._canvas.bind("<ButtonRelease-1>", lambda e: setattr(self, "_drag_origin", None))
@@ -1949,33 +2059,17 @@ class Open3DPreview(tk.Frame):
             self.request(self._image, self._outline)
 
     def _initialize(self):
-        global _O3D_GUI_INITIALIZED
-        if not self.winfo_exists():
-            return
         try:
             import open3d as o3d
 
+            renderer = o3d.visualization.rendering.OffscreenRenderer(MODEL_PREVIEW_SIZE, MODEL_PREVIEW_SIZE)
+            scene = renderer.scene
+            scene.set_background(np.asarray([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
             self._o3d = o3d
-            self._app = o3d.visualization.gui.Application.instance
-            if not _O3D_GUI_INITIALIZED:
-                self._app.initialize()
-                _O3D_GUI_INITIALIZED = True
-            self._window = self._app.create_window("Sign Modeller Internal Preview", 1280, 720)
-            self._widget = o3d.visualization.gui.SceneWidget()
-            self._scene = o3d.visualization.rendering.Open3DScene(self._window.renderer)
-            self._scene.set_background(np.asarray([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
-            self._widget.scene = self._scene
-            self._window.add_child(self._widget)
-            self._widget.frame = self._window.content_rect
-            self._window.set_on_layout(self._layout_scene)
-            self._window.show(False)
-            self._app.run_one_tick()
-        except Exception as exc:
+            self._renderer, self._scene = renderer, scene
+        except (ImportError, OSError, RuntimeError, AttributeError) as exc:
             self._error = str(exc)
             self._show_message(f"3D PREVIEW UNAVAILABLE\n{self._error}")
-            return
-        if self._image is not None:
-            self.request(self._image, self._outline)
 
     def request(self, image, outline, width_mm=None, height_mm=None, linked=None,
                 thickness=None, show_bolts=None, preserve_camera=False):
@@ -2003,12 +2097,12 @@ class Open3DPreview(tk.Frame):
 
     def _render(self):
         self._after_id = None
-        if self._scene is None:
-            if not self._error:
-                self._show_message("STARTING 3D PREVIEW ...")
-            return
         if self._image is None or len(self._outline or []) < 3:
             self._show_message("NO VALID SIGN OUTLINE")
+            return
+        if self._scene is None and not self._error:
+            self._initialize()
+        if self._error or self._scene is None:
             return
         try:
             o3d = self._o3d
@@ -2064,16 +2158,15 @@ class Open3DPreview(tk.Frame):
                                             0.2 / sign_model.MM_PER_3D_UNIT)
                 self._max_camera_distance = max(fit_extent * 100.0, self._camera_distance * 2)
                 self._reset_camera = False
-            self._widget.setup_camera(45.0, bounds, center.astype(np.float32))
             self._apply_orbit(center)
-            self._app.run_one_tick()
             self._capture_frame()
         except (ValueError, RuntimeError, tk.TclError, AttributeError) as exc:
             self._show_message(f"CANNOT RENDER SIGN\n{exc}")
 
-    def _layout_scene(self, layout_context):
-        if self._window is not None and self._widget is not None:
-            self._widget.frame = self._window.content_rect
+    def _resize_preview(self, event):
+        self._show_frame()
+        if self._frame is not None and event.width > 1 and event.height > 1:
+            self._schedule_camera_capture()
 
     def _start_orbit(self, event):
         if self._scene is not None:
@@ -2093,7 +2186,7 @@ class Open3DPreview(tk.Frame):
         self._schedule_camera_capture()
 
     def _apply_orbit(self, center=None):
-        if self._widget is None or self._image is None:
+        if self._scene is None or self._image is None:
             return
         center = np.asarray(center if center is not None else [0.0, 0.0, 0.0], dtype=np.float32)
         cos_pitch = math.cos(self._orbit_pitch)
@@ -2103,7 +2196,7 @@ class Open3DPreview(tk.Frame):
         front = np.array([cos_pitch * sin_yaw, -cos_pitch * cos_yaw, sin_pitch])
         up = np.array([-sin_pitch * sin_yaw, sin_pitch * cos_yaw, cos_pitch])
         eye = center + front.astype(np.float32) * self._camera_distance
-        self._widget.scene.camera.look_at(center, eye, up.astype(np.float32))
+        self._scene.camera.look_at(center, eye, up.astype(np.float32))
 
     def scroll(self, event):
         if self._scene is None:
@@ -2123,22 +2216,34 @@ class Open3DPreview(tk.Frame):
         if self._camera_after_id:
             self.after_cancel(self._camera_after_id)
             self._camera_after_id = None
-        if self._app is None or self._scene is None:
+        if self._renderer is None or self._scene is None:
             return
-        self._app.run_one_tick()
-        width = max(640, min(2048, self._canvas.winfo_width() * 2))
-        height = max(360, min(2048, self._canvas.winfo_height() * 2))
-        camera = self._widget.scene.camera
+        size = MODEL_PREVIEW_SIZE
+        aspect = max(self._canvas.winfo_width(), 2) / max(self._canvas.winfo_height(), 2)
+        width = max(1, round(size * min(1.0, aspect)))
+        height = max(1, round(size * min(1.0, 1.0 / aspect)))
+        left, top = (size - width) // 2, (size - height) // 2
+        # Keep the render target fixed while preserving the visible vertical field of view.
+        fov = math.degrees(2 * math.atan(math.tan(math.radians(22.5)) * size / height))
         extent = self._scene.bounding_box.get_extent()
         near = max(0.01 / sign_model.MM_PER_3D_UNIT, self._camera_distance * 0.001)
         far = max(near + 1.0 / sign_model.MM_PER_3D_UNIT,
               self._camera_distance + float(np.max(extent)) * 10.0)
-        camera.set_projection(45.0, width / height, near, far,
-                    self._o3d.visualization.rendering.Camera.FovType.Vertical)
-        pixels = np.asarray(self._app.render_to_image(self._scene, width, height))
-        if np.issubdtype(pixels.dtype, np.floating):
-            pixels = pixels * 255 if pixels.max(initial=0) <= 1 else pixels
-        self._frame = Image.fromarray(np.uint8(np.clip(pixels, 0, 255)))
+        try:
+            self._scene.camera.set_projection(
+                fov, 1.0, near, far, self._o3d.visualization.rendering.Camera.FovType.Vertical)
+            pixels = np.asarray(self._renderer.render_to_image())[top:top + height, left:left + width]
+            if pixels.size == 0:
+                raise ValueError("The renderer returned an empty image.")
+            if pixels.dtype != np.uint8:
+                if np.issubdtype(pixels.dtype, np.floating) and pixels.max() <= 1:
+                    pixels = pixels * 255
+                pixels = np.uint8(np.clip(pixels, 0, 255))
+            self._frame = Image.fromarray(pixels)
+        except (RuntimeError, ValueError) as exc:
+            self._frame = None
+            self._show_message(f"CANNOT RENDER SIGN\n{exc}")
+            return
         self._show_frame()
 
     def _show_message(self, message):
@@ -2163,12 +2268,8 @@ class Open3DPreview(tk.Frame):
             self.after_cancel(self._after_id)
         if self._camera_after_id:
             self.after_cancel(self._camera_after_id)
-        if self._window is not None:
-            self._window.close()
-            self._app.run_one_tick()
-            self._window = None
-            self._widget = None
-            self._scene = None
+        self._scene = None
+        self._renderer = None
         super().destroy()
 
 

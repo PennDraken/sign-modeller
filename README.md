@@ -10,6 +10,13 @@ Install the dependencies in `requirements.txt`, then run:
 python main.py
 ```
 
+## Browse images
+
+Search filters filenames and layered sign names across all pages after a brief
+pause in typing. **CLEAR** or **Esc** restores the full library without changing
+the staging area. The live 3D preview renders offscreen, without opening a
+separate window, and starts only when there is a sign to preview.
+
 ## Combine images on one sign
 
 1. Open a project and select the image that defines the sign's background.

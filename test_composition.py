@@ -468,6 +468,7 @@ class CompositionEditorTests(CompositionFixture, unittest.TestCase):
         self.project.edited_images.append(self.key)
         self.editor.image_panel.refresh()
         self.editor.image_panel._search_var.set("my sign")
+        self.editor.image_panel._apply_search()
         sections = self.editor.image_panel._sections
         self.assertEqual(len(sections), 1, (self.project.sign_name(self.key),
                                           self.editor.image_panel._all_sections))

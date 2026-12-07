@@ -1,6 +1,8 @@
 import copy
 import os
+import sys
 import tempfile
+import time
 import tkinter as tk
 import unittest
 from types import SimpleNamespace
@@ -8,7 +10,84 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, ImageTk
 
-from modeller import BG, FG, IMAGES_PER_PAGE, ImagePanel, Project, ScrollFrame, SignEditor, SignGridPreview
+from modeller import (
+    App, BG, FG, IMAGES_PER_PAGE, MODEL_PREVIEW_SIZE, ImagePanel, Open3DPreview,
+    Project, ScrollFrame, SignEditor, SignGridPreview,
+)
+
+
+def wait_for_ui(root, ready):
+    deadline = time.monotonic() + 3
+    while not ready() and time.monotonic() < deadline:
+        root.update()
+        time.sleep(0.005)
+    if not ready():
+        raise AssertionError("Timed out waiting for the UI")
+
+
+class NewProjectTests(unittest.TestCase):
+    def test_empty_project_opens_without_optional_icons_or_3d_renderer(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch("modeller.PROJECTS_DIR", folder))
+        app = App()
+        self.addCleanup(app.destroy)
+        app.withdraw()
+        open_image = Image.open
+
+        def without_icons(path, *args, **kwargs):
+            if os.path.dirname(os.fspath(path)).endswith(os.sep + "icons"):
+                raise FileNotFoundError(path)
+            return open_image(path, *args, **kwargs)
+
+        with patch("modeller.Image.open", side_effect=without_icons), \
+                patch("modeller.PromptDialog") as prompt, \
+                patch("modeller.Open3DPreview._initialize") as initialize:
+            prompt.return_value.show.return_value = "New Sign Project"
+            app._page.new_project()
+            self.assertIsInstance(app._page, SignEditor)
+            self.assertEqual(app._page.image_panel.empty.winfo_manager(), "place")
+            self.assertEqual(Project.load(app._page.project.path).name, "New Sign Project")
+            elapsed = tk.BooleanVar(app)
+            app.after(400, lambda: elapsed.set(True))
+            app.wait_variable(elapsed)
+            initialize.assert_not_called()
+
+            preview = app._page.model_preview
+            preview.request(Image.new("RGBA", (4, 4)), [(0, 0), (1, 0), (1, 1), (0, 1)])
+            wait_for_ui(app, lambda: initialize.called)
+            initialize.assert_called_once()
+
+
+class Open3DPreviewTests(unittest.TestCase):
+    def test_canvas_resize_reuses_fixed_render_target_and_updates_frame_aspect(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        preview = Open3DPreview(root)
+        renderer = Mock()
+        renderer.scene.bounding_box.get_extent.return_value = (1.0, 1.0, 1.0)
+        renderer.render_to_image.return_value = Image.new(
+            "RGB", (MODEL_PREVIEW_SIZE, MODEL_PREVIEW_SIZE), "red")
+        create_renderer = Mock(return_value=renderer)
+        rendering = SimpleNamespace(
+            OffscreenRenderer=create_renderer,
+            Camera=SimpleNamespace(FovType=SimpleNamespace(Vertical="vertical")),
+        )
+        with patch.dict(sys.modules, {"open3d": SimpleNamespace(
+                visualization=SimpleNamespace(rendering=rendering))}):
+            preview._initialize()
+
+        for width, height, expected_size in (
+                (600, 300, (MODEL_PREVIEW_SIZE, MODEL_PREVIEW_SIZE // 2)),
+                (300, 600, (MODEL_PREVIEW_SIZE // 2, MODEL_PREVIEW_SIZE))):
+            with patch.object(preview._canvas, "winfo_width", return_value=width), \
+                    patch.object(preview._canvas, "winfo_height", return_value=height):
+                preview._resize_preview(SimpleNamespace(width=width, height=height))
+                preview._capture_frame()
+            self.assertEqual(preview._frame.size, expected_size)
+
+        create_renderer.assert_called_once_with(MODEL_PREVIEW_SIZE, MODEL_PREVIEW_SIZE)
+        self.assertEqual(renderer.render_to_image.call_count, 2)
 
 
 class SignSettingsInheritanceTests(unittest.TestCase):
@@ -109,38 +188,74 @@ class ImageSearchTests(unittest.TestCase):
             patch("modeller.list_folder_images", return_value=[self.folder_image]))
         self.panel = ImagePanel(self.root, self.project, Mock(), self.on_select)
 
+    def search(self, query):
+        self.panel._search_var.set(query)
+        wait_for_ui(self.root, lambda: self.panel._search_after_id is None)
+
     def test_search_filters_all_pages_and_folders_case_insensitively(self):
         self.panel._go_to(1)
-        self.panel._search_var.set("  stop  ")
+        self.search("  stop  ")
         self.assertEqual(self.panel._page, 0)
         self.assertEqual(self.panel._sections[0][2], [self.folder_image])
         self.assertEqual(len(self.panel._sections), 1)
         self.folder_listing.assert_called_once_with(self.folder)
 
     def test_clear_restores_images_and_pagination(self):
-        self.panel._search_var.set("stop")
-        self.panel._search_var.set("")
+        self.search("stop")
+        self.search("")
         self.assertEqual(self.panel._sections, self.panel._all_sections)
         self.assertEqual(len(self.panel._pages), 2)
 
     def test_no_matches_displays_message_and_preserves_selection(self):
         self.panel.select(self.paths[0])
-        self.panel._search_var.set("not-a-sign")
+        self.search("not-a-sign")
         self.assertEqual(self.panel._sections, [])
         self.assertEqual(self.panel.page_label.cget("text"), "PAGE 1 / 1")
-        self.assertEqual(self.panel.scroll.inner.winfo_children()[0].cget("text"), "NO MATCHING IMAGES")
+        self.assertEqual(self.panel.scroll.inner.pack_slaves()[0].cget("text"), "NO MATCHING IMAGES")
         self.assertEqual(self.panel._selected, self.paths[0])
         self.on_select.assert_called_once_with(self.paths[0])
 
     def test_staged_sign_can_be_opened_when_filtered_out(self):
         target = self.paths[-1]
         self.project.edited_images.append(target)
-        self.panel._search_var.set("stop")
+        self.panel.refresh_edited_state()
+        self.search("stop")
         self.assertIn(target, self.panel._staged_rows)
         self.panel._open_staged(target)
         self.assertEqual(self.panel._search_var.get(), "")
         self.assertEqual(self.panel._selected, target)
         self.on_select.assert_called_once_with(target)
+
+    def test_typing_renders_only_last_query_and_keeps_staging_rows(self):
+        target = self.paths[-1]
+        self.project.edited_images.append(target)
+        self.panel.refresh_edited_state()
+        staged_row = self.panel._staged_rows[target]
+        with patch.object(self.panel, "_render_page", wraps=self.panel._render_page) as render:
+            for query in ("s", "st", "sto", "stop"):
+                self.panel._search_var.set(query)
+            render.assert_not_called()
+            wait_for_ui(self.root, lambda: self.panel._search_after_id is None)
+            render.assert_called_once()
+        self.assertEqual(self.panel._sections[0][2], [self.folder_image])
+        self.assertIs(self.panel._staged_rows[target], staged_row)
+
+    def test_large_page_yields_then_builds_remaining_cells(self):
+        first = self.panel._groups[0]
+        cell_counts = []
+        self.root.after(0, lambda: cell_counts.append(len(first._cells)))
+        wait_for_ui(self.root, lambda: bool(cell_counts))
+        self.assertLess(cell_counts[0], IMAGES_PER_PAGE)
+        wait_for_ui(self.root, lambda: len(first._cells) == IMAGES_PER_PAGE)
+        self.assertIn(self.paths[IMAGES_PER_PAGE - 1], first._thumbs)
+
+    def test_switching_pages_cancels_incomplete_gallery_build(self):
+        first = self.panel._groups[0]
+        self.assertLess(len(first._cells), IMAGES_PER_PAGE)
+        self.panel._go_to(1)
+        self.assertEqual(first.winfo_manager(), "")
+        self.assertIn(self.paths[-1], self.panel._groups[0]._thumbs)
+        wait_for_ui(self.root, lambda: not first.winfo_exists())
 
     def test_refresh_preserves_search(self):
         self.panel._search_var.set("stop")
@@ -157,7 +272,7 @@ class ImageSearchTests(unittest.TestCase):
         self.panel.refresh()
         self.root.update()
         for query in ("stop", "sign-100", "stop"):
-            self.panel._search_var.set(query)
+            self.search(query)
             self.root.update()
             thumb = next(iter(self.panel._groups[0]._thumbs.values()))
             displayed = ImageTk.getimage(thumb._photo).convert("RGB")
